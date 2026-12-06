@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""アイカツカード買取＆相場観測所 収集器。
+
+データ源:
+  - pricebase: PRICE BASE アイカツ買取目安表 (1ページ) を直接取得。
+    金額が明示された行だけを観測対象にし、価格を記録する
+    （「買取中！」のみの行は価格なし＝対象外。フルコンプ掲載分は
+    そちらで拾う）。
+  - fullcomp: フルコンプ秋葉原店のアイカツ！アンコール買取表
+    (kaitori/16264) を直接取得。全行に買取価格が付くアンコールの
+    主軸。表データは静的HTML内の JS 配列 (var tableData) に埋め
+    込まれているため、正規表現で全行パースする。秋葉原店の買取表
+    一覧に旧シリーズのアイカツ表は無い（2026-12-06 確認）ため、
+    旧シリーズの買取は PRICE BASE が担う。
+  - furima: Yahoo!フリマ (paypayfleamarket.yahoo.co.jp) の出品中
+    価格の統計（平均・中央値・出品数）。対象は買取表2源の和集合
+    （＝カードマスタ）の全カードで、カードごとに検索する。
+    パラレル版と通常版はタイトル内の「パラレル／★」有無で分離
+    する（価格帯が2桁違うため分離必須）。同一クエリで取れる
+    通常／パラレルは1リクエストにまとめる。
+
+同定キー (cards.code): 「シリーズ区分|型番|レアリティ|パラレル|
+バリエーション」の複合キー。型番だけでは一意にならない
+（年次違いの同型番、(第1弾)/(特典) 等の同型番バリエーション、
+再録）ための設計（フェーズ1 STATUS.md 参照）。
+
+価格記録は「変化した日だけ記録」方式。同一 (code, source) で
+(price, stock) が前回記録と同一なら新規行を作らない。
+furima_stats も (mean, median, count) が同一なら記録しない。
+"""
+import argparse
+import datetime
+import html as html_mod
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import time
+import unicodedata
+import urllib.request
+import urllib.error
+import urllib.parse
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(BASE, "data", "kansoku.db")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+PRICEBASE_URL = "https://price-base.com/useful/aikatu-kaitorilist"
+FULLCOMP_URL = "https://www.fullcomp.jp/akihabara/kaitori/16264"
+FURIMA_SEARCH = "https://paypayfleamarket.yahoo.co.jp/search/"
+
+# フリマ検索のリクエスト間隔（秒）。取得時間と合わせて実効
+# 約5〜6秒/件になる。人間の検索閲覧の範囲に収める設計値。
+FURIMA_INTERVAL = 4.0
+
+# PRICE BASE のセクション名 → (シリーズキー, 表示名)
+SERIES_MAP = {
+    "アイカツ！アンコール": ("encore", "アイカツ！アンコール"),
+    "アイカツプラネット！": ("planet", "アイカツプラネット！"),
+    "2012～2013シリーズ": ("y2012", "アイカツ！（2012～2013）"),
+    "2014シリーズ": ("y2014", "アイカツ！（2014）"),
+    "2015シリーズ": ("y2015", "アイカツ！（2015）"),
+    "2016シリーズ": ("y2016", "アイカツ！（2016）"),
+    "アイカツスターズ！": ("stars", "アイカツスターズ！"),
+    "アイカツフレンズ！・オンパレード！": ("friends", "アイカツフレンズ！／オンパレード！"),
+    "プロモ・限定カード": ("promo", "プロモ・限定カード"),
+    "カードセット・付属品": ("set", "カードセット・付属品"),
+    "高額カード": ("high", "高額カード"),
+}
+# シリーズ解決の優先順（先に処理したセクションのシリーズを正とする。
+# プロモ・高額カードは他セクションとの重複掲載が多いため後ろ）
+SECTION_ORDER = [
+    "アイカツ！アンコール", "アイカツプラネット！",
+    "2012～2013シリーズ", "2014シリーズ", "2015シリーズ",
+    "2016シリーズ", "アイカツスターズ！",
+    "アイカツフレンズ！・オンパレード！",
+    "カードセット・付属品", "プロモ・限定カード", "高額カード",
+]
+SERIES_NAMES = {v[0]: v[1] for v in SERIES_MAP.values()}
+
+RARITY_JP = {
+    "ノーマル": "N", "レア": "R", "プレミアムレア": "PR",
+    "アンコールレア": "ER", "キャンペーンレア": "CP",
+}
+CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9★][A-Za-z0-9★-]*-\S+$")
+
+
+def fetch(url, timeout=60):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "ja,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", errors="ignore")
+
+
+def norm(s):
+    return unicodedata.normalize("NFKC", s or "").strip()
+
+
+def make_key(series, card_code, rarity, parallel, variant):
+    return "|".join([series, card_code, rarity or "",
+                     "P" if parallel else "", variant or ""])
+
+
+# ---------- PRICE BASE ----------
+def parse_pricebase_meta(meta):
+    """meta 文字列から (型番, レアリティ, 年次) を取り出す。
+
+    形式バリエーション: 'ER E1-30' / 'SEC U3-37' / 'ノーマル P-42' /
+    'レア 01-51' / 'レア 14 06-49' / '15 PA-019' / '16 PA-003' /
+    'プレミアムレア 32-★-★'。型番は末尾トークン、レアリティは
+    先頭トークン（日本語ラベル or 英字コード）、年次は2桁数字
+    トークン。型番が取れない行は (None, ...) を返す。
+    """
+    parts = norm(meta).split()
+    if not parts:
+        return None, None, None
+    code = None
+    if CODE_TOKEN_RE.match(parts[-1]) and any(
+            ch.isdigit() or ch == "★" for ch in parts[-1]):
+        code = parts[-1].upper()
+    if code is None:
+        return None, None, None
+    rarity = None
+    year = None
+    for tok in parts[:-1]:
+        if tok in RARITY_JP:
+            rarity = RARITY_JP[tok]
+        elif re.fullmatch(r"[A-Za-z]+\+?", tok):
+            rarity = tok.upper()
+        elif re.fullmatch(r"\d{2}", tok):
+            year = tok
+    return code, rarity, year
+
+
+def clean_pb_name(title, rarity):
+    """PRICE BASE のタイトルから (コーデ名, パラレル, バリエーション)。
+
+    タイトル形式: 'コーデ名/キャラ名'、アンコール分は
+    'コーデ名 ER（パラレル）' のようにレアリティ表記と
+    （パラレル）が付き、旧シリーズは 'コーデ名(第1弾)/キャラ名'
+    のようにバリエーション括弧が付く。
+    """
+    name = norm(title)
+    parallel = "（パラレル）" in name or "(パラレル)" in name
+    name = name.replace("（パラレル）", "").replace("(パラレル)", "")
+    name = name.split("/")[0].strip()
+    # 末尾のレアリティ表記（' ER' 等）を落とす
+    if rarity:
+        m = re.search(r"\s+" + re.escape(rarity) + r"$", name)
+        if m:
+            name = name[:m.start()].strip()
+    # 末尾のバリエーション括弧
+    variant = ""
+    m = re.search(r"[（(]([^（）()]+)[）)]$", name)
+    if m:
+        variant = m.group(1).strip()
+        name = name[:m.start()].strip()
+    return name, parallel, variant
+
+
+def infer_series(code, year):
+    """高額カードセクション等でシリーズが決まらない行の推定。"""
+    if year:
+        if year in ("12", "13"):
+            return "y2012"
+        if year in ("14", "15", "16"):
+            return "y20" + year
+    if code:
+        if code.startswith(("E1-", "EP-")):
+            return "encore"
+        if code.startswith("U"):
+            return "planet"
+        if code.startswith(("FJ", "OPR")):
+            return "friends"
+        if code.startswith(("SA-", "S")):
+            return "stars"
+    return "high"
+
+
+def parse_pricebase(page_html):
+    """全セクションを処理順に走査し、行リストを返す。
+
+    各行: {section, series_hint, card_code, rarity, year, name,
+    parallel, variant, price（金額明示が無ければ None）, image_url}
+    """
+    raw_sections = {}
+    sections = re.split(
+        r'<div[^>]*class="pack-section"[^>]*data-pack="([^"]*)"[^>]*>',
+        page_html)
+    for i in range(1, len(sections) - 1, 2):
+        raw_sections[html_mod.unescape(sections[i]).strip()] = sections[i + 1]
+    rows = []
+    for sec_name in SECTION_ORDER:
+        body = raw_sections.get(sec_name)
+        if body is None:
+            continue
+        series, _disp = SERIES_MAP[sec_name]
+        for li in re.findall(r"<li>(.*?)</li>", body, re.S):
+            title_m = re.search(
+                r'class="price-list-title"[^>]*>(.*?)</p>', li, re.S)
+            meta_m = re.search(
+                r'class="price-list-meta"[^>]*>(.*?)</p>', li, re.S)
+            price_m = re.search(
+                r'class="price-list-price"[^>]*>(.*?)</p>', li, re.S)
+            if not (title_m and meta_m):
+                continue
+            title = html_mod.unescape(
+                re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+            meta = html_mod.unescape(
+                re.sub(r"<[^>]+>", "", meta_m.group(1))).strip()
+            code, rarity, year = parse_pricebase_meta(meta)
+            if code is None:
+                continue  # 型番が取れない行（セット・付属品等）は対象外
+            name, parallel, variant = clean_pb_name(title, rarity)
+            price = None
+            if price_m:
+                ptxt = re.sub(r"<[^>]+>", "", price_m.group(1))
+                pm = re.search(r"[\d,]+", ptxt)
+                if pm:
+                    price = int(pm.group(0).replace(",", ""))
+            img_m = re.search(r'<img[^>]*src="([^"]+)"', li)
+            img_url = html_mod.unescape(img_m.group(1)) if img_m else None
+            rows.append({
+                "section": sec_name, "series_hint": series,
+                "card_code": code, "rarity": rarity, "year": year,
+                "name": name, "parallel": parallel, "variant": variant,
+                "price": price, "image_url": img_url,
+            })
+    return rows
+
+
+# ---------- フルコンプ（秋葉原店・アンコール） ----------
+FC_ROW_RE = re.compile(
+    r'\[(\d+),\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)",'
+    r'\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)"\]')
+
+
+def parse_fullcomp(page_html):
+    rows = []
+    for m in FC_ROW_RE.finditer(page_html):
+        _no, part, _type, rar_raw, name_raw, _note, _x, price_s = m.groups()
+        rar_jp = norm(rar_raw)  # 半角カナ→全角
+        rarity = RARITY_JP.get(rar_jp, rar_jp)
+        name_field = norm(name_raw)
+        parallel = ("★" in name_field) or ("※パラレル" in name_field)
+        code_m = re.search(r"\(([A-Za-z0-9★-]+)\)", name_field)
+        if not code_m:
+            continue
+        card_code = code_m.group(1).upper()
+        # 型番末尾にレアリティ表記がくっつく表記がある
+        # （例: 'E1-35PR★' → 'E1-35'）
+        suf = re.match(r"^(.+-\d+)(?:[A-Z]+★?|★)$", card_code)
+        if suf:
+            card_code = suf.group(1)
+        name = re.sub(r"^【[^】]*】", "", name_field)
+        name = re.sub(r"\([^()]*\)\s*(※パラレル)?\s*$", "", name).strip()
+        price = int(price_s.replace(",", "")) if price_s.strip() else None
+        rows.append({
+            "series_hint": "encore", "card_code": card_code,
+            "rarity": rarity, "name": name, "parallel": parallel,
+            "variant": "", "part": part, "price": price,
+            "image_url": None,
+        })
+    return rows
+
+
+# ---------- キー解決（2源の和集合マスタ） ----------
+def resolve_master(pb_rows, fc_rows):
+    """買取2源の行から canonical key を確定し、マスタを返す。
+
+    戻り値: {key: card_dict}, {key: {"pricebase": price,
+    "fullcomp": price}}
+    - PRICE BASE は金額明示行のみマスタ入りする（未掲載カードは
+      フルコンプ側で拾う）。
+    - 同一 (series, card_code, parallel, variant) でレアリティが
+      片方だけ空の重複は、レアリティ付きの方へ寄せる。
+    """
+    cards = {}
+    prices = {}
+
+    def add(row, source):
+        series = row["series_hint"]
+        if series == "set":
+            # セット・付属品セクションにも単品カードの重複掲載が
+            # あるため、既存カードがあればそちらへ寄せる
+            cand = set()
+            for k, c in cards.items():
+                if (c["card_code"] == row["card_code"]
+                        and c["parallel"] == (1 if row["parallel"] else 0)
+                        and c["variant"] == row.get("variant", "")
+                        and (not c["rarity"] or not row.get("rarity")
+                             or c["rarity"] == row["rarity"])):
+                    cand.add(c["series"])
+            if len(cand) == 1:
+                series = cand.pop()
+        if series in ("high", "promo"):
+            series = infer_series(row["card_code"], row.get("year"))
+            if series == "high" and row["series_hint"] == "promo":
+                series = "promo"
+            # 推定できなかった行は、既存カード（シリーズセクション
+            # 由来）に同一カードがあればそちらへ寄せる
+            # （高額カードセクションは他セクションとの重複掲載）
+            if series in ("high", "promo"):
+                cand = set()
+                for k, c in cards.items():
+                    if (c["card_code"] == row["card_code"]
+                            and c["parallel"] == (1 if row["parallel"]
+                                                  else 0)
+                            and c["variant"] == row.get("variant", "")
+                            and (not c["rarity"] or not row.get("rarity")
+                                 or c["rarity"] == row["rarity"])):
+                        cand.add(c["series"])
+                if len(cand) == 1:
+                    series = cand.pop()
+        key = make_key(series, row["card_code"], row.get("rarity"),
+                       row["parallel"], row.get("variant", ""))
+        if key not in cards:
+            # 同一カードの重複掲載寄せ: 型番＋名前＋パラレル＋
+            # バリエーションが一致する既存カードが1つだけあれば、
+            # セクション由来のシリーズよりそちらを正とする
+            # （高額カード等の年次推定で別キー化するのを防ぐ）
+            same = [k for k, c in cards.items()
+                    if c["card_code"] == row["card_code"]
+                    and c["name"] == row["name"]
+                    and c["parallel"] == (1 if row["parallel"] else 0)
+                    and c["variant"] == row.get("variant", "")
+                    and (not c["rarity"] or not row.get("rarity")
+                         or c["rarity"] == row["rarity"])]
+            if len(same) == 1:
+                key = same[0]
+                series = cards[key]["series"]
+        if key not in cards:
+            # レアリティ空違いの既存キーがあればそちらへ寄せる
+            alt = None
+            for k in cards:
+                p = k.split("|")
+                if (p[0] == series and p[1] == row["card_code"]
+                        and p[3] == ("P" if row["parallel"] else "")
+                        and p[4] == row.get("variant", "")
+                        and (p[2] == "" or not row.get("rarity"))):
+                    alt = k
+                    break
+            if alt:
+                key = alt
+        if key not in cards:
+            cards[key] = {
+                "code": key, "name": row["name"],
+                "rarity": row.get("rarity"),
+                "series": series,
+                "series_name": SERIES_NAMES.get(series, series),
+                "card_code": row["card_code"],
+                "part": row.get("part"),
+                "parallel": 1 if row["parallel"] else 0,
+                "variant": row.get("variant", ""),
+                "image_url": row.get("image_url"),
+            }
+            prices[key] = {}
+        else:
+            c = cards[key]
+            if not c.get("image_url") and row.get("image_url"):
+                c["image_url"] = row["image_url"]
+            if not c.get("part") and row.get("part"):
+                c["part"] = row["part"]
+            if not c.get("rarity") and row.get("rarity"):
+                # レアリティが判明したのでキーを作り直す
+                new_key = make_key(series, row["card_code"],
+                                   row["rarity"], row["parallel"],
+                                   row.get("variant", ""))
+                if new_key != key and new_key not in cards:
+                    cards[new_key] = cards.pop(key)
+                    cards[new_key]["code"] = new_key
+                    cards[new_key]["rarity"] = row["rarity"]
+                    prices[new_key] = prices.pop(key)
+                    key = new_key
+        if row.get("price") is not None:
+            # 同一ソース内の重複掲載は先勝ち（シリーズセクションを
+            # 高額カード・プロモより先に処理している）
+            prices[key].setdefault(source, row["price"])
+    for r in pb_rows:
+        if r["price"] is not None:
+            add(r, "pricebase")
+    for r in fc_rows:
+        add(r, "fullcomp")
+    return cards, prices
+
+
+# ---------- Yahoo!フリマ ----------
+def furima_search(keyword):
+    """検索1ページ目（最大100件）の出品 [(id, title, price)]。
+
+    ヒット0件は HTTP 404 で返るため、出品なしとして [] を返す。
+    """
+    url = FURIMA_SEARCH + urllib.parse.quote(keyword)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept-Language": "ja"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            h = r.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return []
+        raise
+    items = {}
+    for im in re.finditer(
+            r'\{"id":"(z\d+)","title":"((?:[^"\\]|\\.)*)","price":(\d+)', h):
+        title = im.group(2)
+        if "\\u" in title:
+            title = title.encode().decode("unicode_escape", errors="ignore")
+        items[im.group(1)] = (title, int(im.group(3)))
+    return [(i, t, p) for i, (t, p) in items.items()]
+
+
+SET_WORDS = ("セット", "一式", "コンプリート", "まとめ売り", "まとめ")
+
+
+def furima_stats_for(items, card):
+    """出品リストから対象カード分を絞り、統計を返す。
+
+    絞り込み: 型番がタイトルにあるものを主とし（アンコール等）、
+    無ければコーデ名一致で拾う（旧シリーズ）。セット売り等の
+    タイトルは除外。パラレルは「パラレル／★」有無で分離する。
+    戻り値: (mean, median, count) / 出品なしは None。
+    """
+    code = card["card_code"]
+    name = card["name"]
+    code_hits = [it for it in items if code and code in norm(it[1])]
+    if code_hits:
+        pool = code_hits
+    else:
+        # 名前一致で拾う場合、別型番（アンコール再録 E1-xx 等）が
+        # タイトルに明記された出品は別カードなので除外する
+        pool = []
+        for it in items:
+            t = norm(it[1])
+            if not (name and name in t):
+                continue
+            others = re.findall(r"[A-Z]{1,3}\d*-\d+", t)
+            if any(o != code for o in others):
+                continue
+            pool.append(it)
+    sel = []
+    for _id, title, price in pool:
+        t = norm(title)
+        if any(w in t for w in SET_WORDS):
+            continue
+        is_par = ("パラレル" in t) or ("★" in t)
+        if is_par != bool(card["parallel"]):
+            continue
+        sel.append(price)
+    if not sel:
+        return None
+    return (round(statistics.mean(sel)), int(statistics.median(sel)),
+            len(sel))
+
+
+def furima_query(card):
+    """カードの検索クエリ。アンコール／プラネットは型番＋コーデ名、
+    旧シリーズは型番をタイトルに書く出品がほぼ無いためコーデ名。"""
+    if card["series"] in ("encore", "planet"):
+        return "%s %s" % (card["card_code"], card["name"])
+    return card["name"]
+
+
+# ---------- DB ----------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cards (
+  code TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  rarity TEXT,
+  series TEXT,
+  series_name TEXT,
+  card_code TEXT,
+  part TEXT,
+  parallel INTEGER NOT NULL DEFAULT 0,
+  variant TEXT,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  image_url TEXT
+);
+CREATE TABLE IF NOT EXISTS prices (
+  code TEXT NOT NULL,
+  source TEXT NOT NULL,
+  date TEXT NOT NULL,
+  price INTEGER,
+  stock INTEGER,
+  PRIMARY KEY (code, source, date)
+);
+CREATE TABLE IF NOT EXISTS furima_stats (
+  code TEXT NOT NULL,
+  date TEXT NOT NULL,
+  mean INTEGER,
+  median INTEGER,
+  count INTEGER NOT NULL,
+  PRIMARY KEY (code, date)
+);
+CREATE TABLE IF NOT EXISTS runs (
+  date TEXT NOT NULL,
+  source TEXT NOT NULL,
+  fetched INTEGER NOT NULL,
+  stored INTEGER NOT NULL,
+  note TEXT,
+  PRIMARY KEY (date, source)
+);
+"""
+
+
+def record_run(conn, today, source, fetched, stored, note=""):
+    prev = conn.execute(
+        "SELECT fetched FROM runs WHERE source = ? AND date < ? "
+        "ORDER BY date DESC LIMIT 1", (source, today)).fetchone()
+    if prev and prev[0] and fetched < prev[0] * 0.5:
+        note = (note + " WARN_FETCHED_DROP prev=%d" % prev[0]).strip()
+        print("WARNING: %s fetched dropped sharply: prev=%d now=%d"
+              % (source, prev[0], fetched), file=sys.stderr)
+    conn.execute(
+        """INSERT INTO runs (date, source, fetched, stored, note)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(date, source) DO UPDATE SET
+             fetched = excluded.fetched,
+             stored = MAX(runs.stored, excluded.stored),
+             note = excluded.note""",
+        (today, source, fetched, stored, note))
+    conn.commit()
+
+
+def store_master(conn, cards, today):
+    for c in cards.values():
+        conn.execute(
+            """INSERT INTO cards (code, name, rarity, series, series_name,
+                                  card_code, part, parallel, variant,
+                                  first_seen, last_seen, image_url)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(code) DO UPDATE SET
+                 name = excluded.name,
+                 rarity = COALESCE(excluded.rarity, cards.rarity),
+                 part = COALESCE(excluded.part, cards.part),
+                 last_seen = excluded.last_seen,
+                 image_url = COALESCE(cards.image_url,
+                                      excluded.image_url)""",
+            (c["code"], c["name"], c["rarity"], c["series"],
+             c["series_name"], c["card_code"], c["part"], c["parallel"],
+             c["variant"], today, today, c["image_url"]))
+    conn.commit()
+
+
+def store_price(conn, code, source, today, price, stock=None):
+    """変化した日だけ記録。記録したら True。"""
+    if price is None:
+        return False
+    prev = conn.execute(
+        """SELECT price, stock FROM prices
+           WHERE code = ? AND source = ? ORDER BY date DESC LIMIT 1""",
+        (code, source)).fetchone()
+    if prev and prev[0] == price and prev[1] == stock:
+        return False
+    conn.execute(
+        """INSERT OR REPLACE INTO prices (code, source, date, price, stock)
+           VALUES (?, ?, ?, ?, ?)""",
+        (code, source, today, price, stock))
+    return True
+
+
+def collect_buy(today, conn):
+    """買取2源を取得し、マスタと価格を保存する。マスタを返す。"""
+    raw_dir = os.path.join(BASE, "data", "raw", today)
+    os.makedirs(raw_dir, exist_ok=True)
+    pb_html = fetch(PRICEBASE_URL)
+    with open(os.path.join(raw_dir, "pricebase.html"), "w",
+              encoding="utf-8") as f:
+        f.write(pb_html)
+    pb_rows = parse_pricebase(pb_html)
+    pb_priced = [r for r in pb_rows if r["price"] is not None]
+    print("pricebase: rows=%d priced=%d" % (len(pb_rows), len(pb_priced)),
+          flush=True)
+    fc_html = fetch(FULLCOMP_URL)
+    with open(os.path.join(raw_dir, "fullcomp.html"), "w",
+              encoding="utf-8") as f:
+        f.write(fc_html)
+    fc_rows = parse_fullcomp(fc_html)
+    print("fullcomp: rows=%d" % len(fc_rows), flush=True)
+
+    cards, prices = resolve_master(pb_rows, fc_rows)
+    store_master(conn, cards, today)
+    stored = {"pricebase": 0, "fullcomp": 0}
+    fetched = {"pricebase": 0, "fullcomp": 0}
+    for key, srcs in prices.items():
+        for src, price in srcs.items():
+            if price is not None:
+                fetched[src] += 1
+                if store_price(conn, key, src, today, price):
+                    stored[src] += 1
+    conn.commit()
+    record_run(conn, today, "pricebase", fetched["pricebase"],
+               stored["pricebase"],
+               "priced_rows=%d" % len(pb_priced))
+    record_run(conn, today, "fullcomp", fetched["fullcomp"],
+               stored["fullcomp"], "rows=%d" % len(fc_rows))
+    print("master: %d cards" % len(cards), flush=True)
+    return cards
+
+
+def collect_furima(today, conn, cards, limit=None,
+                   interval=FURIMA_INTERVAL):
+    """カードごとにフリマ検索し、相場統計を記録する。
+
+    通常／パラレル等の同一クエリは1リクエストにまとめる。
+    """
+    groups = {}
+    for c in cards.values():
+        groups.setdefault(furima_query(c), []).append(c)
+    queries = sorted(groups)
+    if limit:
+        queries = queries[:limit]
+    print("furima: %d unique queries for %d cards (interval %.1fs)"
+          % (len(queries), len(cards), interval), flush=True)
+    stored = 0
+    with_price = 0
+    errors = 0
+    for i, q in enumerate(queries):
+        try:
+            items = furima_search(q)
+        except Exception as e:
+            print("furima: query %r FAILED %s" % (q, e), file=sys.stderr,
+                  flush=True)
+            errors += 1
+            items = []
+            time.sleep(10)
+        for c in groups[q]:
+            st = furima_stats_for(items, c) if items else None
+            if st is None:
+                mean = median = None
+                count = 0
+            else:
+                mean, median, count = st
+                with_price += 1
+            prev = conn.execute(
+                """SELECT mean, median, count FROM furima_stats
+                   WHERE code = ? ORDER BY date DESC LIMIT 1""",
+                (c["code"],)).fetchone()
+            if prev and tuple(prev) == (mean, median, count):
+                continue
+            conn.execute(
+                """INSERT OR REPLACE INTO furima_stats
+                   (code, date, mean, median, count)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (c["code"], today, mean, median, count))
+            stored += 1
+            if count > 0:
+                store_price(conn, c["code"], "furima", today, median,
+                            count)
+        conn.commit()
+        if (i + 1) % 25 == 0:
+            print("furima: %d/%d queries done (with_price=%d stored=%d "
+                  "errors=%d)" % (i + 1, len(queries), with_price, stored,
+                                  errors), flush=True)
+        if i + 1 < len(queries):
+            time.sleep(interval)
+    record_run(conn, today, "furima", len(queries), stored,
+               "cards_with_price=%d errors=%d interval=%.1fs"
+               % (with_price, errors, interval))
+    print("furima: done queries=%d cards_with_price=%d stored=%d "
+          "errors=%d" % (len(queries), with_price, stored, errors),
+          flush=True)
+    return with_price
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("source",
+                    choices=["pricebase", "fullcomp", "buy", "furima",
+                             "all"])
+    ap.add_argument("--date", default=None)
+    ap.add_argument("--furima-limit", type=int, default=None,
+                    help="フリマ検索クエリ数の上限（テスト用）")
+    ap.add_argument("--furima-interval", type=float,
+                    default=FURIMA_INTERVAL)
+    args = ap.parse_args()
+    today = args.date or datetime.datetime.now(
+        datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d")
+
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(SCHEMA)
+
+    failed = []
+    cards = None
+    if args.source in ("pricebase", "fullcomp", "buy", "furima", "all"):
+        try:
+            cards = collect_buy(today, conn)
+        except Exception as e:
+            print("buy: FAILED %s" % e, file=sys.stderr)
+            failed.append("buy")
+    if args.source in ("furima", "all"):
+        try:
+            collect_furima(today, conn, cards, limit=args.furima_limit,
+                           interval=args.furima_interval)
+        except Exception as e:
+            print("furima: FAILED %s" % e, file=sys.stderr)
+            failed.append("furima")
+    conn.close()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
