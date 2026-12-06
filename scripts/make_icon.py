@@ -1,59 +1,154 @@
 #!/usr/bin/env python3
-"""サイトアイコン（仮）を生成する。
+"""アイカツカード買取＆相場観測所 サイトアイコンの生成スクリプト。
 
-正式アイコンが決まるまでの仮置きとして、ピンク地に金の星を描いた
-シンプルなアイコンを assets/icon/*.b64 に出力する
-（ラブカ観測所と同じ base64 同梱方式）。
+モチーフ: AI生成の虹野ゆめイラスト（社長承認済み、2026-12-06 正式採用）。
+正方形・淡ピンク背景の生成画像をそのまま活かし、背景色は一切置換しない。
+
+手順:
+  1. 生成画像（1600x1600）からクロップする。通常版は顔中心で
+     顔が大きく入る構図、maskable 版は少し引いた構図で顔が
+     セーフゾーン（中央 80%）に収まるようにする。
+  2. クロップ端に近白ピクセルが残った場合は、素材自身の背景色
+     （画像左端中央から実測した淡ピンク）で埋めて地を連続させる。
+     これは背景の置換ではなく、素材の地の延長である。
+  3. 角丸マスクは OS 側が付けるので、画像は正方形いっぱいに描く。
+
+出力: assets/icon/ に base64 形式 (*.b64) で置く。
+リポジトリはテキスト転送のみのため、バイナリは card-img と同じ
+.b64 方式で同梱し、generate_site.mjs が dist ルートへ復元する。
+生成画像の原本も icon-ai/yume-icon-source.webp.b64 として
+.b64 形式で保管し、このスクリプト単体で再現できるようにする。
+再生成: python3 scripts/make_icon.py
 """
 import base64
 import io
-import math
 import os
+from collections import deque
 
-from PIL import Image, ImageDraw
+import numpy as np
+from PIL import Image
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(BASE, "assets", "icon")
+OUT_DIR = os.path.join(BASE, "assets", "icon")
+SRC_DIR = os.path.join(BASE, "icon-ai")
+SRC_WEBP = os.path.join(
+    SRC_DIR,
+    "media-generation-aikatsu-yume-icon-0-"
+    "be4ff28b-b9ec-473b-a853-e1deb7bd25f6.webp")
+SRC_B64 = os.path.join(SRC_DIR, "yume-icon-source.webp.b64")
+
+# クロップ範囲（素材 1600x1600 座標）。顔の範囲はおよそ
+# x 589-1131 / y 456-1045、顔中心はおよそ (860, 750)。
+CROP_NORMAL = (360, 200, 1360, 1200)    # 1000x1000 顔中心
+CROP_MASKABLE = (210, 70, 1510, 1370)   # 1300x1300 少し引いた構図
+
+L = 1024  # 論理サイズ
 
 
-def draw_icon(size, scale=1.0):
-    img = Image.new("RGB", (size, size), (253, 242, 248))
-    d = ImageDraw.Draw(img)
-    cx = cy = size / 2
-    r_out = size * 0.34 * scale
-    r_in = r_out * 0.45
-    pts = []
-    for i in range(10):
-        ang = -math.pi / 2 + i * math.pi / 5
-        r = r_out if i % 2 == 0 else r_in
-        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
-    d.polygon(pts, fill=(245, 158, 11))
-    return img
+def load_source():
+    if os.path.exists(SRC_WEBP):
+        return Image.open(SRC_WEBP).convert("RGB")
+    with open(SRC_B64) as f:
+        raw = base64.decodebytes(f.read().encode("ascii"))
+    return Image.open(io.BytesIO(raw)).convert("RGB")
 
 
-def to_b64(img, fmt, **kw):
+def sample_bg(im):
+    """素材自身の背景色（淡ピンク）を左端中央から実測する。"""
+    return im.getpixel((30, im.height // 2))
+
+
+def extend_bg(im, bg):
+    """クロップの端に接した近白ピクセルだけを、素材の背景色で埋める。
+
+    キャラ内部の白（衣装等）は端に接していないため
+    フラッドフィルでは届かず保持される。
+    """
+    a = np.asarray(im).astype(int)
+    near_white = (a[:, :, 0] > 248) & (a[:, :, 1] > 248) & (a[:, :, 2] > 248)
+    h, w = near_white.shape
+    mask = np.zeros((h, w), dtype=bool)
+    dq = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if near_white[y, x] and not mask[y, x]:
+                mask[y, x] = True
+                dq.append((y, x))
+    for y in range(h):
+        for x in (0, w - 1):
+            if near_white[y, x] and not mask[y, x]:
+                mask[y, x] = True
+                dq.append((y, x))
+    while dq:
+        y, x = dq.popleft()
+        for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+            if 0 <= ny < h and 0 <= nx < w and near_white[ny, nx] \
+                    and not mask[ny, nx]:
+                mask[ny, nx] = True
+                dq.append((ny, nx))
+    out = a.copy()
+    out[mask] = bg
+    return Image.fromarray(out.astype(np.uint8))
+
+
+def render(src_im, crop, bg):
+    return extend_bg(src_im.crop(crop), bg).resize((L, L), Image.LANCZOS)
+
+
+def save_b64(img, name, size=None, fmt="PNG"):
+    if size is not None:
+        img = img.resize((size, size), Image.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, fmt, **kw)
-    return base64.b64encode(buf.getvalue()).decode()
+    img.save(buf, format=fmt)
+    b64 = base64.encodebytes(buf.getvalue()).decode("ascii")
+    with open(os.path.join(OUT_DIR, name + ".b64"), "w") as f:
+        f.write(b64)
+    return len(buf.getvalue())
 
 
 def main():
-    os.makedirs(OUT, exist_ok=True)
-    base = draw_icon(512)
-    files = {
-        "favicon.png": to_b64(base, "PNG"),
-        "apple-touch-icon.png": to_b64(base.resize((180, 180)), "PNG"),
-        "icon-192.png": to_b64(base.resize((192, 192)), "PNG"),
-        "icon-512.png": to_b64(base, "PNG"),
-        "icon-maskable-512.png": to_b64(draw_icon(512, scale=0.78), "PNG"),
-    }
+    os.makedirs(OUT_DIR, exist_ok=True)
+    src = load_source()
+    bg = sample_bg(src)
+    print(f"sampled background: {bg}")
+
+    # 原本を .b64 でも保管（リポジトリ側で再現可能にするため）
+    if os.path.exists(SRC_WEBP) and not os.path.exists(SRC_B64):
+        with open(SRC_WEBP, "rb") as f:
+            raw = f.read()
+        with open(SRC_B64, "w") as f:
+            f.write(base64.encodebytes(raw).decode("ascii"))
+        print(f"source archived: {SRC_B64}")
+
+    normal = render(src, CROP_NORMAL, bg)
+    maskable = render(src, CROP_MASKABLE, bg)
+
+    # プレビュー (リポジトリには入れない作業用)
+    preview = "/tmp/aikatsu-icon-preview.png"
+    normal.resize((512, 512), Image.LANCZOS).save(preview)
+    normal.resize((48, 48), Image.LANCZOS).save("/tmp/aikatsu-icon-48.png")
+    maskable.resize((512, 512), Image.LANCZOS).save(
+        "/tmp/aikatsu-icon-maskable.png")
+    maskable.resize((48, 48), Image.LANCZOS).save(
+        "/tmp/aikatsu-icon-maskable-48.png")
+
+    total = 0
+    total += save_b64(normal, "favicon.png", 512)
+    total += save_b64(normal, "apple-touch-icon.png", 180)
+    total += save_b64(normal, "icon-192.png", 192)
+    total += save_b64(normal, "icon-512.png", 512)
+    total += save_b64(maskable, "icon-maskable-512.png", 512)
+
+    # favicon.ico (16/32/48 マルチサイズ)
     ico_buf = io.BytesIO()
-    base.save(ico_buf, "ICO", sizes=[(16, 16), (32, 32), (48, 48)])
-    files["favicon.ico"] = base64.b64encode(ico_buf.getvalue()).decode()
-    for name, b64 in files.items():
-        with open(os.path.join(OUT, name + ".b64"), "w") as f:
-            f.write(b64)
-    print("icons written:", ", ".join(sorted(files)))
+    normal.resize((256, 256), Image.LANCZOS).save(
+        ico_buf, format="ICO", sizes=[(16, 16), (32, 32), (48, 48)])
+    with open(os.path.join(OUT_DIR, "favicon.ico.b64"), "w") as f:
+        f.write(base64.encodebytes(ico_buf.getvalue()).decode("ascii"))
+    total += len(ico_buf.getvalue())
+
+    print(f"icons written to {OUT_DIR} (raw total {total} bytes)")
+    print(f"preview: {preview}")
 
 
 if __name__ == "__main__":

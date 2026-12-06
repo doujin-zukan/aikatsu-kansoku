@@ -131,3 +131,11 @@
   - リポジトリ初期化時にプロバイダ側で空の README.md が自動生成されている（内容は空 blob）。実害なし、そのまま残置。
 - **adsense-code.html の内容を変更**：従来のラブカ版（rabuka-top スロット入り）から、パブリッシャースクリプト（adsbygoogle.js の script タグ）のみの bare 版に差し替えて push した。ADSENSE_CODE シークレットにはこの bare 版の内容を登録すること（スロット付きユニットは入れない）。
 - 残工程：③Web UI で .github/workflows/daily.yml 作成（deploy-staging/daily.yml の内容）→ ④シークレット4件登録（FTP_PASSWORD はユーザー本人の入力が必要）→ ⑤ワークフロー手動実行 → ⑥https://aikatsu.kurousagi-investor.com/ の実地確認
+
+## 正式アイコン設定（2026-12-06）
+
+- 仮アイコン（ピンク地＋金の星）から正式アイコンへ差し替え。モチーフは AI 生成の**虹野ゆめ**イラストで、**社長が 2026-12-06 に承認**済み。
+- 原本：`icon-ai/media-generation-aikatsu-yume-icon-0-be4ff28b-b9ec-473b-a853-e1deb7bd25f6.webp`（1600x1600、顔寄りのバストアップ）。リポジトリ再現用に `icon-ai/yume-icon-source.webp.b64` としても保管。
+- `scripts/make_icon.py` をホロカ方式に書き換え：通常版は顔中心の 1000x1000 クロップ（顔が大きく入る）、maskable 版は 1300x1300 の少し引いた構図（顔が中央セーフゾーン内）。背景色は置換せず、端の近白のみ素材自身の淡ピンク（実測 254,217,239）で延長。
+- 出力（`assets/icon/*.b64`、全6件を再生成）：favicon.png（512）／apple-touch-icon.png（180）／icon-192.png／icon-512.png／icon-maskable-512.png／favicon.ico（16/32/48）。
+- 生成器 `generate_site.mjs` のアイコン／manifest URL には `?v=` のバージョンクエリが無いため、生成器は無変更（ホロカのようなクエリ方式は採用していない）。反映は次回デプロイ時。
