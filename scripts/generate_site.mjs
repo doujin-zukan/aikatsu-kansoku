@@ -210,6 +210,22 @@ const recordDays = daysBetween(firstDate, today) + 1;
 const todayStored = runs.filter((r) => r.date === today)
   .reduce((s, r) => s + r.stored, 0);
 
+// アイカツ関連商品（楽天アフィリエイト）の静的厳選リスト。
+// 日次収集には組み込まない。価格は調査時点の楽天市場の表示価格。
+const RAKUTEN_GOODS = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(
+      path.join(BASE, "scripts", "rakuten_goods.json"), "utf8"));
+  } catch { return { items: [] }; }
+})();
+const aflLink = (itemUrl) => {
+  const id4 = RAKUTEN_GOODS.affiliate?.id4;
+  if (!id4) return itemUrl;
+  return "https://hb.afl.rakuten.co.jp/ichiba/" + id4 +
+    "/?pc=" + encodeURIComponent(itemUrl) + "&link_type=hybrid_url";
+};
+const goodsHtml = (g) => `<div class="card goods"><a href="${aflLink(g.url)}" target="_blank" rel="sponsored nofollow noopener"><img class="goods-img" src="${esc(g.img)}" alt="${esc(g.name)}" width="150" height="150" loading="lazy"><div class="name">${esc(g.name)}</div><div class="price-row"><span class="price">${yen(g.price)}</span></div><div class="muted">${esc(g.shop)}</div></a></div>`;
+
 // ---------- 指数 ----------
 // アイカツ指数: 基準日（観測開始日）のフリマ中央値上位100種を固定
 // バスケットとし、各銘柄の価格比（当日価格/基準日価格）の単純
@@ -269,6 +285,10 @@ h2::before{content:"";width:5px;height:20px;background:#ec4899;border-radius:3px
 .hscroll>.card{flex:none;scroll-snap-align:start}
 .hscroll-cards>.card{width:min(232px,60vw)}
 .hscroll-packs>.card{width:min(190px,52vw)}
+.hscroll-goods>.card{width:min(168px,44vw)}
+.goods a{text-decoration:none;color:inherit}
+.goods-img{width:100%;height:auto;aspect-ratio:1;object-fit:contain;border-radius:6px;background:#fff}
+.goods .name{font-size:.82rem;line-height:1.35;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .more-link{margin-left:auto;font-size:13px;font-weight:600;white-space:nowrap}
 .card{background:#fff;border:1px solid #f5e0e8;border-radius:12px;padding:14px 16px;box-shadow:0 1px 3px rgba(80,20,50,.05)}
 .card .name{font-weight:700;font-size:15px;line-height:1.45}
@@ -372,8 +392,17 @@ function navHtml(active) {
     ["compare", "/compare/", "比較"],
     ["mylist", "/mylist/", "マイリスト"],
   ];
+  // ユーティリティ/法務系はメニュー（サイドバー相当）に集約し、
+  // トップページ本体には出さない（2026-12-06 社長指示）。
+  const utilItems = [
+    ["/privacy/", "プライバシーポリシー"],
+    ["/contact/", "お問い合わせ"],
+    ["/pr/", "PR表記"],
+  ];
   const main = items.map(([k, href, label]) =>
     `<a href="${href}"${k === active ? ' class="active"' : ""}>${label}</a>`
+  ).join("") + utilItems.map(([href, label]) =>
+    `<a href="${href}">${label}</a>`
   ).join("");
   const icons = { home: "⌂", all: "▦", index: "↗", compare: "⇄", mylist: "★" };
   const bottom = items.map(([k, href, label]) =>
@@ -383,9 +412,18 @@ function navHtml(active) {
 }
 
 function layout({ title, desc, path: p, body, active = "",
-                  extraHead = "" }) {
+                  extraHead = "", topPage = false }) {
   const fullTitle = title ? `${title} | ${SITE}` : SITE;
   const nav = navHtml(active);
+  // トップページではフッターのユーティリティ系リンク（プライバシー/
+  // お問い合わせ）と連絡先メールを出さない。メニューから辿れる
+  // （2026-12-06 社長指示：トップに出すと見づらい）。
+  const footerNav = topPage
+    ? `<nav><a href="/about/">このサイトについて</a><a href="/chart-index/about/">指数の説明</a></nav>`
+    : `<nav><a href="/about/">このサイトについて</a><a href="/chart-index/about/">指数の説明</a><a href="/privacy/">プライバシーポリシー</a><a href="/contact/">お問い合わせ</a></nav>`;
+  const footerMail = topPage
+    ? ""
+    : `<p>お問い合わせ：<a href="mailto:a84@muse.ai">a84@muse.ai</a></p>\n`;
   return `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -415,11 +453,10 @@ ${extraHead}${ADSENSE_CODE ? ADSENSE_CODE + "\n" : ""}</head>
 ${ADSENSE_SLOT_HTML ? `<div class="ad-slot">${ADSENSE_SLOT_HTML}</div>\n` : ""}${body}
 </main>
 <footer><div class="inner">
-<nav><a href="/about/">このサイトについて</a><a href="/chart-index/about/">指数の説明</a><a href="/privacy/">プライバシーポリシー</a><a href="/contact/">お問い合わせ</a></nav>
+${footerNav}
 <p>価格データ出典：フリマ相場は<a href="https://paypayfleamarket.yahoo.co.jp/" rel="nofollow">Yahoo!フリマ</a>の出品中価格（平均・中央値・出品数）、買取価格は<a href="https://www.fullcomp.jp/akihabara/" rel="nofollow">フルコンプ秋葉原店</a>の買取表、買取目安は<a href="https://price-base.com/useful/aikatu-kaitorilist" rel="nofollow">PRICE BASE</a>の買取目安表の公開価格を記録したものです。価格は記録時点のもので、現在の価格・在庫を保証しません。</p>
 <p>${SITE}は個人運営の非公式サイトです。アイカツ！シリーズおよびデータカードダス アイカツ！の権利者とは関係ありません。カード画像は出典元（PRICE BASE）の掲載画像を参照表示しています。</p>
-<p>お問い合わせ：<a href="mailto:a84@muse.ai">a84@muse.ai</a></p>
-</div></footer>
+${footerMail}</div></footer>
 <nav class="bottom-nav">${nav.bottom}</nav>
 <script src="/assets/app.js?v=20261206-1"></script>
 </body>
@@ -619,8 +656,10 @@ ${fallers.length
 
 <h2>レアリティから探す</h2>
 <p>${rarityList.map(([r, ms]) =>
-  `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>`,
-  { active: "home" });
+  `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>
+${(RAKUTEN_GOODS.items || []).length ? `<h2>アイカツ関連商品</h2>
+<div class="hscroll hscroll-goods">${(RAKUTEN_GOODS.items || []).map((g) => goodsHtml(g)).join("")}</div>` : ""}`,
+  { active: "home", topPage: true });
 
 // ---------- カード一覧 ----------
 page("all-card/index.html", "/all-card/", "カード一覧",
@@ -1104,6 +1143,16 @@ page("contact/index.html", "/contact/", "お問い合わせ",
 <p>価格データの誤り・掲載内容に関するご指摘は、出典元の価格と照合のうえ、次回以降の記録で修正します。価格は1日1回の記録のため、現在の価格と異なる場合があります。あらかじめご了承ください。</p>
 <p>権利者様からの掲載に関するご連絡がありましたら、内容を確認のうえ速やかに対応いたします。</p>
 <p><a href="/about/">このサイトについて</a>／<a href="/">トップへ戻る</a></p>`);
+
+page("pr/index.html", "/pr/", "PR表記",
+  `${SITE}の広告・アフィリエイトプログラムに関する表記。`,
+  `<h1>PR表記</h1>
+<h2>広告について</h2>
+<p>当サイトでは、第三者配信の広告サービス（Google AdSense）を利用しています。広告配信事業者は、ユーザーの興味に応じた広告を表示するためにCookieを使用することがあります。Cookieを無効にする方法や広告設定については、Googleの広告設定ページをご確認ください。</p>
+<h2>アフィリエイトプログラムについて</h2>
+<p>当サイトの「関連商品」などの一部リンクには、楽天アフィリエイトのアフィリエイトリンクが含まれています。リンク先の商品価格・在庫状況は変動しますので、最新の情報は各販売ページでご確認ください。関連商品の価格は${RAKUTEN_GOODS.checked_date || ""}時点の表示価格です。</p>
+<h2>価格データとの関係</h2>
+<p>広告の掲載やアフィリエイトによる収益・手数料の有無が、当サイトが記録する価格データ・指数・買い時判定に影響することはありません。価格は出典元の公開価格をそのまま記録しています。</p>`);
 
 // ---------- クライアント用データ ----------
 const clientData = {
