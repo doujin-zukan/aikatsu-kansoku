@@ -196,6 +196,21 @@ def infer_series(code, year):
     return "high"
 
 
+def pb_full_image_url(url):
+    """PRICE BASE 画像URLのサムネイル接尾辞（-206x300 等）を外し、
+    原寸URLを返す。
+
+    2026-12-07 画質対応（社長指摘）: PB ページの <img> は WordPress
+    の生成サムネイル（-206x300 / -300x206 等）を指していて、その
+    まま保存するとカードページで小さい画像が拡大表示されていた。
+    原寸ファイルは接尾辞を外したURLに常時存在する（実測で確認）。
+    selfhost 側の候補生成 (_pb_image_candidates) と同じ正規化を、
+    保存時点でも行う。"""
+    if not url:
+        return url
+    return re.sub(r"-\d+x\d+(?=\.[a-z]+$)", "", url)
+
+
 def parse_pricebase(page_html):
     """全セクションを処理順に走査し、行リストを返す。
 
@@ -238,7 +253,8 @@ def parse_pricebase(page_html):
                 if pm:
                     price = int(pm.group(0).replace(",", ""))
             img_m = re.search(r'<img[^>]*src="([^"]+)"', li)
-            img_url = html_mod.unescape(img_m.group(1)) if img_m else None
+            img_url = pb_full_image_url(
+                html_mod.unescape(img_m.group(1))) if img_m else None
             rows.append({
                 "section": sec_name, "series_hint": series,
                 "card_code": code, "rarity": rarity, "year": year,
