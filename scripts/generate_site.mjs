@@ -437,7 +437,7 @@ function layout({ title, desc, path: p, body, active = "",
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="${SITE}">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"${SITE}","url":"${ORIGIN}/"}</script>
-<link rel="stylesheet" href="/style.css?v=20261206-1">
+<link rel="stylesheet" href="/style.css?v=20261207-1">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
