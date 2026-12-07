@@ -456,7 +456,7 @@ th{background:#fdf2f8;font-size:12px;color:#78716c}
 .btn{display:inline-block;background:#ec4899;color:#fff;font-weight:700;border:none;border-radius:10px;padding:9px 18px;font-size:14px;cursor:pointer}
 .btn:hover{background:#db2777;text-decoration:none}
 .btn.ghost{background:#fff;color:#be185d;border:1px solid #ec4899}
-.btn.mylist-on{background:#be185d}
+.btn.mylist-on{background:#be185d;color:#fff}
 .big-price{font-size:30px;font-weight:800;line-height:1.2}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
 footer{background:#fff;border-top:1px solid #f5e0e8;padding:20px 16px 84px;font-size:12px;color:#78716c}
@@ -561,7 +561,7 @@ function layout({ title, desc, path: p, body, active = "",
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="${SITE}">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"${SITE}","url":"${ORIGIN}/"}</script>
-<link rel="stylesheet" href="/style.css?v=20261207-1">
+<link rel="stylesheet" href="/style.css?v=20261207-2">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -1111,7 +1111,10 @@ render();
 });
 });
 }
-render();
+// app.js（AikatsuMylist の定義）はレイアウト末尾で読み込まれるため、
+// 初回描画は DOMContentLoaded まで遅延させる（実行順バグ修正 2026-12-07）。
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', render);
+else render();
 })();
 </script>`,
 { active: "mylist"});
