@@ -1188,6 +1188,21 @@ if (fs.existsSync(ICON_SRC)) {
     }
   }
 }
+// 自前配信のカード画像を dist へ復元する（ホロカ観測所と同方式）。
+// リポジトリには base64 形式 (assets/card-img/<slug>.jpg.b64) で同梱し、
+// ここで .jpg に戻す。収集器の selfhost ステップが生成する。
+const CARD_IMG_SRC = path.join(BASE, "assets", "card-img");
+if (fs.existsSync(CARD_IMG_SRC)) {
+  const dst = path.join(DIST, "assets", "card-img");
+  fs.mkdirSync(dst, { recursive: true });
+  for (const fn of fs.readdirSync(CARD_IMG_SRC)) {
+    if (fn.endsWith(".jpg.b64")) {
+      const b64 = fs.readFileSync(path.join(CARD_IMG_SRC, fn), "utf8");
+      fs.writeFileSync(path.join(dst, fn.slice(0, -4)),
+        Buffer.from(b64.replace(/\s+/g, ""), "base64"));
+    }
+  }
+}
 writePage("site.webmanifest", JSON.stringify({
   name: SITE,
   short_name: "アイカツ観測所",

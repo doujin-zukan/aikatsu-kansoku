@@ -27,6 +27,11 @@
 価格記録は「変化した日だけ記録」方式。同一 (code, source) で
 (price, stock) が前回記録と同一なら新規行を作らない。
 furima_stats も (mean, median, count) が同一なら記録しない。
+
+カード画像は selfhost ステップで自前配信に切り替えるものがある
+（assets/card-img/<slug>.jpg.b64、ホロカ観測所と同方式）。
+image_url が '/assets/%' のものは store_master の COALESCE により
+収集側では絶対に上書きされない。
 """
 import argparse
 import datetime
@@ -669,11 +674,262 @@ def collect_furima(today, conn, cards, limit=None,
     return with_price
 
 
+# ---------- 画像の自前配信 (selfhost) ----------
+# ホロカ観測所と同方式：画像が無い／死んでいるカードの画像を
+# PRICE BASE の掲載画像から取得して JPG 化し、リポジトリ同梱
+# (assets/card-img/<slug>.jpg.b64) に切り替える。生成器が
+# dist/assets/card-img/ へ復元して自前配信する。
+# image_url が '/assets/%' のものは store_master 側でも絶対に
+# 上書きしない（COALESCE で既存値が勝つ）。
+# Pillow が無い環境（GitHub Actions 等）では何もせずスキップする。
+
+CARD_IMG_DIR = os.path.join(BASE, "assets", "card-img")
+# GitHub連携の1ファイル上限の目安。b64 がこれを超える画像は
+# 品質・サイズを落として収める（push 不能になるため）。
+B64_LIMIT = 87000
+
+
+def image_slug(code):
+    return re.sub(r"[^a-z0-9-]", "_", code.lower())
+
+
+def fetch_bytes(url):
+    """curl でバイナリ取得し (HTTPステータス, バイト列) を返す。
+    通信自体の失敗は (0, b"")。"""
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["curl", "-s", "--max-time", "60", "-A", "Mozilla/5.0",
+             "-w", "\n%{http_code}", url],
+            capture_output=True, timeout=90)
+    except Exception:
+        return 0, b""
+    body, _, code = proc.stdout.rpartition(b"\n")
+    try:
+        status = int(code.strip())
+    except ValueError:
+        return 0, b""
+    return status, body
+
+
+def _encode_jpg_b64(im, quality):
+    import base64
+    import io
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=quality)
+    return base64.encodebytes(buf.getvalue())
+
+
+def _save_selfhost(code, data):
+    """画像バイト列を JPG 化して assets/card-img/<slug>.jpg.b64 に
+    保存し、自前配信パスを返す。"""
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    if im.width < 50 or im.height < 50:
+        raise ValueError("image too small: %sx%s" % (im.width, im.height))
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    b64 = _encode_jpg_b64(im, 82)
+    if len(b64) > B64_LIMIT:
+        for q in (78, 72, 66, 60):
+            b64 = _encode_jpg_b64(im, q)
+            if len(b64) <= B64_LIMIT:
+                break
+    if len(b64) > B64_LIMIT:
+        w, h = im.size
+        for scale in (0.9, 0.8, 0.7, 0.6, 0.5):
+            small = im.resize((int(w * scale), int(h * scale)),
+                              Image.LANCZOS)
+            b64 = _encode_jpg_b64(small, 66)
+            if len(b64) <= B64_LIMIT:
+                break
+    os.makedirs(CARD_IMG_DIR, exist_ok=True)
+    path = os.path.join(CARD_IMG_DIR, image_slug(code) + ".jpg.b64")
+    with open(path, "wb") as f:
+        f.write(b64)
+    return "/assets/card-img/%s.jpg" % image_slug(code)
+
+
+def _fetch_working(candidates):
+    """候補URLを順に取得し、最初に 200 で画像として開けたものの
+    (URL, バイト列) を返す。全滅時は (None, saw_status)。
+    saw_status は「1件でもHTTP応答があったか」。"""
+    saw_status = False
+    for url in candidates:
+        if not url:
+            continue
+        status, data = fetch_bytes(url)
+        if status:
+            saw_status = True
+        if status != 200 or not data:
+            continue
+        try:
+            import io
+            from PIL import Image
+            im = Image.open(io.BytesIO(data))
+            im.load()
+            if im.width < 50 or im.height < 50:
+                continue
+        except Exception:
+            continue
+        return url, data, saw_status
+    return None, None, saw_status
+
+
+def _url_status(url):
+    """URL の HTTP ステータスを返す。接続自体に失敗したら None
+    （一時的な障害とみなし、そのカードには触らない判断に使う）。"""
+    import subprocess
+    out = subprocess.run(
+        ["curl", "-sI", "-A", "Mozilla/5.0", "--max-time", "25",
+         "-o", "/dev/null", "-w", "%{http_code}", url],
+        capture_output=True, text=True).stdout.strip()
+    return int(out) if out.isdigit() and out != "000" else None
+
+
+def pb_image_index(pb_html):
+    """PRICE BASE ページの全行（金額なし行を含む）から
+    (型番, パラレル) → [(名前, 画像URL)] の索引を作る。
+
+    parse_pricebase が meta 解釈に失敗して落とす行（例:
+    ' EP-019 N'）があるため、li 単位の走査で補完する。
+    """
+    index = {}
+
+    def add(row):
+        if not row.get("image_url") or not row.get("card_code"):
+            return
+        key = (row["card_code"], bool(row["parallel"]))
+        index.setdefault(key, []).append((row["name"], row["image_url"]))
+
+    for row in parse_pricebase(pb_html):
+        add(row)
+    for li in re.findall(r"<li>(.*?)</li>", pb_html, re.S):
+        title_m = re.search(
+            r'class="price-list-title"[^>]*>(.*?)</p>', li, re.S)
+        meta_m = re.search(
+            r'class="price-list-meta"[^>]*>(.*?)</p>', li, re.S)
+        img_m = re.search(r'<img[^>]*src="([^"]+)"', li)
+        if not (title_m and meta_m and img_m):
+            continue
+        meta = html_mod.unescape(
+            re.sub(r"<[^>]+>", "", meta_m.group(1))).strip()
+        m = re.match(r"^([A-Za-z0-9]+-\d+)\s+([A-Z]+)$", meta)
+        if not m:
+            continue
+        title = html_mod.unescape(
+            re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+        name, parallel, _variant = clean_pb_name(title, m.group(2))
+        add({"card_code": m.group(1), "name": name,
+             "parallel": parallel,
+             "image_url": html_mod.unescape(img_m.group(1))})
+    return index
+
+
+def _pb_image_candidates(card, index):
+    """カードに対応する PRICE BASE 画像URL候補（フルサイズ優先）。
+
+    ファイル名に型番・レアリティが含まれ、パラレル版は _p1 を
+    含むことを検証してから採用する（別カードの画像を掴まない
+    ためのガード）。"""
+    cc = (card["card_code"] or "").lower()
+    rar = (card["rarity"] or "").lower()
+    if not cc:
+        return []
+    name_norm = norm(card["name"]).replace("＆", "&")
+    scored = []
+    for name, url in index.get((card["card_code"],
+                                bool(card["parallel"])), []):
+        fn = url.rsplit("/", 1)[-1].lower()
+        if cc not in fn:
+            continue
+        if rar and not re.search(
+                r"[_-]" + re.escape(rar) + r"([_.-]|$)", fn):
+            continue
+        if ("_p1" in fn) != bool(card["parallel"]):
+            continue
+        scored.append((norm(name).replace("＆", "&") == name_norm, url))
+    scored.sort(key=lambda t: not t[0])
+    out = []
+    for _eq, url in scored:
+        full = re.sub(r"-\d+x\d+(?=\.[a-z]+$)", "", url)
+        for cand in (full, url):
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+def selfhost_images(conn, today, pb_html=None):
+    """画像が NULL のカードと、リモートURLが死んでいるカードを
+    PRICE BASE 画像の自前配信へ切り替える。
+
+    供給元は PRICE BASE のみ（フルコンプ買取表には画像が無い。
+    PB は金額なし行にも画像があり、マスタ収録カードは全て
+    PB ページに画像つきで載ることを 2026-12-07 に確認済み）。
+    どの候補からも取得できないカードはそのまま（NULL は
+    プレースホルダ表示になる）にして、件数だけ報告する。
+    """
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        print("selfhost: Pillow not available, skipped", file=sys.stderr)
+        return 0
+    if pb_html is None:
+        raw_path = os.path.join(BASE, "data", "raw", today,
+                                "pricebase.html")
+        if os.path.exists(raw_path):
+            with open(raw_path, encoding="utf-8") as f:
+                pb_html = f.read()
+        else:
+            pb_html = fetch(PRICEBASE_URL)
+    index = pb_image_index(pb_html)
+    stats = {"saved": 0, "alive": 0, "unresolved": 0, "error": 0}
+    rows = conn.execute(
+        "SELECT code, card_code, name, rarity, parallel, image_url"
+        " FROM cards").fetchall()
+    for code, card_code, name, rarity, parallel, url in rows:
+        if url and url.startswith("/assets/"):
+            if os.path.exists(os.path.join(
+                    CARD_IMG_DIR, image_slug(code) + ".jpg.b64")):
+                continue
+        elif url:
+            st = _url_status(url)
+            if st is None or st == 200:
+                stats["alive"] += 1
+                continue
+        card = {"card_code": card_code, "name": name,
+                "rarity": rarity, "parallel": parallel}
+        cands = _pb_image_candidates(card, index)
+        got_url, data, _saw = _fetch_working(cands)
+        if got_url is None:
+            stats["unresolved"] += 1
+            print("selfhost: no image found for %s (%s)"
+                  % (code, card_code), file=sys.stderr)
+            continue
+        try:
+            new_path = _save_selfhost(code, data)
+        except Exception as e:
+            print("selfhost: save failed %s (%s)" % (code, e),
+                  file=sys.stderr)
+            stats["error"] += 1
+            continue
+        conn.execute("UPDATE cards SET image_url = ? WHERE code = ?",
+                     (new_path, code))
+        stats["saved"] += 1
+    conn.commit()
+    print("selfhost: saved=%d alive=%d unresolved=%d error=%d"
+          % (stats["saved"], stats["alive"], stats["unresolved"],
+             stats["error"]), flush=True)
+    return stats["saved"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("source",
                     choices=["pricebase", "fullcomp", "buy", "furima",
-                             "all"])
+                             "all", "selfhost"])
     ap.add_argument("--date", default=None)
     ap.add_argument("--furima-limit", type=int, default=None,
                     help="フリマ検索クエリ数の上限（テスト用）")
@@ -702,6 +958,12 @@ def main():
         except Exception as e:
             print("furima: FAILED %s" % e, file=sys.stderr)
             failed.append("furima")
+    if args.source in ("buy", "all", "selfhost"):
+        try:
+            selfhost_images(conn, today)
+        except Exception as e:
+            # 画像の自前配信は失敗しても収集全体は止めない
+            print("selfhost: FAILED %s" % e, file=sys.stderr)
     conn.close()
     return 1 if failed else 0
 
