@@ -240,13 +240,26 @@ for (const c of pubs) {
 }
 const severeHits = [...sentinelHits,
   ...inversionHits.filter((l) => l.includes("（大幅逆転）"))];
-console.log(`[品質ガード] 画像なし公開カード: ${imagelessPubs.length} 件 / センチネル価格: ${sentinelHits.length} 件 / 販売<買取: ${inversionHits.length} 件（うち大幅逆転 ${severeHits.length - sentinelHits.length} 件）`);
-if (imagelessPubs.length || severeHits.length || inversionHits.length) {
+// 同一カードの重複掲載の検出（PDCA 2026-12-07）: variant 違いで
+// 同一 (card_code, parallel) が2レコード化すると、ランキングで
+// 同じカードが2行出る。データ側の寄せ漏れをビルド時に可視化する。
+const dupGroups = new Map();
+for (const c of pubs) {
+  const k = `${c.card_code}|${c.parallel ? "P" : ""}`;
+  if (!dupGroups.has(k)) dupGroups.set(k, []);
+  dupGroups.get(k).push(c.code);
+}
+const dupHits = [...dupGroups.entries()]
+  .filter(([, v]) => v.length > 1)
+  .map(([k, v]) => `${k}: ${v.join(", ")}`);
+console.log(`[品質ガード] 画像なし公開カード: ${imagelessPubs.length} 件 / センチネル価格: ${sentinelHits.length} 件 / 販売<買取: ${inversionHits.length} 件（うち大幅逆転 ${severeHits.length - sentinelHits.length} 件） / 重複カード: ${dupHits.length} 件`);
+if (imagelessPubs.length || severeHits.length || inversionHits.length || dupHits.length) {
   const guardLines = [];
   if (imagelessPubs.length) {
     guardLines.push(`画像なし公開カード ${imagelessPubs.length} 件（トップ欄から除外）: ` +
       imagelessPubs.map((c) => c.code).join(", "));
   }
+  for (const l of dupHits) guardLines.push(`重複カード（要対応）: ${l}`);
   for (const l of severeHits) guardLines.push(`価格異常（要対応）: ${l}`);
   if (inversionHits.length) {
     guardLines.push(`販売<買取 ${inversionHits.length} 件: ` + inversionHits.join(" / "));
@@ -1156,17 +1169,17 @@ page("ranking/index.html", "/ranking/", "高額ランキング",
 <h2>フリマ相場（中央値）</h2>
 <table><tr><th>順位</th><th>カード</th><th>レアリティ</th><th>フリマ相場</th><th>出品数</th><th>前日比</th><th>判定</th></tr>
 ${byFurimaDesc.filter((c) => c.furima).slice(0, 100).map((c, i) =>
-`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a><div class="code small muted">${esc(c.card_code)}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.furima.price)}</b></td><td>${c.fstat ? c.fstat.count + "件" : "—"}</td><td>${chgBadge(c.chg1) || "—"}</td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
+`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a>${c.parallel ? ' <span class="chip">パラレル</span>' : ""}<div class="code small muted">${esc(c.card_code)}${c.variant ? "（" + esc(c.variant) + "）" : ""}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.furima.price)}</b></td><td>${c.fstat ? c.fstat.count + "件" : "—"}</td><td>${chgBadge(c.chg1) || "—"}</td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
 </table>
 <h2>買取価格（フルコンプ秋葉原店）</h2>
 <table><tr><th>順位</th><th>カード</th><th>レアリティ</th><th>買取価格</th><th>判定</th></tr>
 ${byBuyFcDesc.filter((c) => c.buyFc).slice(0, 100).map((c, i) =>
-`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a><div class="code small muted">${esc(c.card_code)}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.buyFc.price)}</b></td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
+`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a>${c.parallel ? ' <span class="chip">パラレル</span>' : ""}<div class="code small muted">${esc(c.card_code)}${c.variant ? "（" + esc(c.variant) + "）" : ""}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.buyFc.price)}</b></td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
 </table>
 <h2>買取目安（PRICE BASE）</h2>
 <table><tr><th>順位</th><th>カード</th><th>レアリティ</th><th>買取目安</th><th>判定</th></tr>
 ${byBuyPbDesc.filter((c) => c.buyPb).slice(0, 100).map((c, i) =>
-`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a><div class="code small muted">${esc(c.card_code)}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.buyPb.price)}</b></td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
+`<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a>${c.parallel ? ' <span class="chip">パラレル</span>' : ""}<div class="code small muted">${esc(c.card_code)}${c.variant ? "（" + esc(c.variant) + "）" : ""}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.buyPb.price)}</b></td><td><span class="badge ${c.judge.key}">${esc(c.judge.label)}</span></td></tr>`).join("")}
 </table>`);
 
 // ---------- シリーズ・レアリティの一覧ハブ ----------

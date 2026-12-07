@@ -111,6 +111,15 @@ def make_key(series, card_code, rarity, parallel, variant):
                      "P" if parallel else "", variant or ""])
 
 
+# variant のうち、別物のカードを示すもの（同一カード寄せの対象外）。
+# 「キャラクターサイン入り」はサイン入りという別商品のため、同じ
+# 型番・名前でも別カードとして残す。それ以外の variant（「第1弾」
+# 「S.H.Figuarts特典」等）は PB の掲載タイトル由来の注記で、同一
+# カードの別タイトル掲載があり得るため寄せ対象とする（2026-12-07
+# ランキング重複 PDCA）。
+IDENTITY_VARIANTS = {"キャラクターサイン入り"}
+
+
 # ---------- PRICE BASE ----------
 def parse_pricebase_meta(meta):
     """meta 文字列から (型番, レアリティ, 年次) を取り出す。
@@ -325,15 +334,20 @@ def resolve_master(pb_rows, fc_rows):
         key = make_key(series, row["card_code"], row.get("rarity"),
                        row["parallel"], row.get("variant", ""))
         if key not in cards:
-            # 同一カードの重複掲載寄せ: 型番＋名前＋パラレル＋
-            # バリエーションが一致する既存カードが1つだけあれば、
-            # セクション由来のシリーズよりそちらを正とする
-            # （高額カード等の年次推定で別キー化するのを防ぐ）
+            # 同一カードの重複掲載寄せ: 型番＋名前＋パラレルが一致する
+            # 既存カードが1つだけあれば、セクション由来のシリーズより
+            # そちらを正とする（高額カード等の年次推定で別キー化する
+            # のを防ぐ）。variant は寄せの条件にしない: PB が同一
+            # カードを「(第1弾)」「(S.H.Figuarts特典)」の2タイトルで
+            # 掲載し、variant 違いだけで別カード化してランキング重複
+            # を起こしたため（2026-12-07）。ただし variant が別物を
+            # 示す場合（IDENTITY_VARIANTS）は寄せない。
             same = [k for k, c in cards.items()
                     if c["card_code"] == row["card_code"]
                     and c["name"] == row["name"]
                     and c["parallel"] == (1 if row["parallel"] else 0)
-                    and c["variant"] == row.get("variant", "")
+                    and c["variant"] not in IDENTITY_VARIANTS
+                    and row.get("variant", "") not in IDENTITY_VARIANTS
                     and (not c["rarity"] or not row.get("rarity")
                          or c["rarity"] == row["rarity"])]
             if len(same) == 1:
@@ -386,6 +400,19 @@ def resolve_master(pb_rows, fc_rows):
             # 同一ソース内の重複掲載は先勝ち（シリーズセクションを
             # 高額カード・プロモより先に処理している）
             prices[key].setdefault(source, row["price"])
+    # 正規版を先に処理する: 同一カードの別タイトル掲載
+    # （「(第1弾)」「(S.H.Figuarts特典)」）は先勝ちで正規版の価格を
+    # 採用するため、特典系バリエーションを同一セクション内で後回し
+    # にする（PB の掲載順への依存を断ち、採用価格を確定させる。
+    # 2026-12-07 ランキング重複の再発防止）。安定ソートのため
+    # それ以外の順序は変わらない。
+    def _pb_order(r):
+        try:
+            sec_i = SECTION_ORDER.index(r["section"])
+        except ValueError:
+            sec_i = len(SECTION_ORDER)
+        return (sec_i, 1 if r.get("variant") == "S.H.Figuarts特典" else 0)
+    pb_rows = sorted(pb_rows, key=_pb_order)
     for r in pb_rows:
         if r["price"] is not None:
             add(r, "pricebase")
