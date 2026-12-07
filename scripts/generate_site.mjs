@@ -1389,3 +1389,57 @@ writePage("sitemap.xml",
   `\n</urlset>\n`);
 
 console.log(`generated: ${sitemapUrls.length} pages (cards=${pubs.length}, series=${seriesList.length}, rarities=${rarityList.length}, indexMembers=${indexMembers.length}) -> ${DIST}`);
+
+// ---------- リンク整合性ガード（PDCA 2026-12-07、全観測所共通） ----------
+// 生成した全 HTML の内部リンク（href="/..."）が、生成物ファイルとして
+// 実在するかを生成直後に総点検する。ハブページ欠落（/series/・/rarity/
+// の 403）や、消えたカードページへのリンク残りは、社長の実機タップで
+// 初めて発覚してきたため、ビルド時に機械検出する。本サイトは全種公開
+// のため公開判定由来のリンク切れは起きないが、ハブ欠落の検出に使う。
+{
+  const htmlFiles = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name.endsWith(".html")) htmlFiles.push(p);
+    }
+  };
+  walk(DIST);
+  const resolveInternal = (raw) => {
+    const p = raw.split("#")[0].split("?")[0];
+    if (!p) return true;
+    if (p === "/") return fs.existsSync(path.join(DIST, "index.html"));
+    const rel = p.replace(/^\//, "");
+    if (p.endsWith("/")) return fs.existsSync(path.join(DIST, rel, "index.html"));
+    if (rel.split("/").pop().includes("."))
+      return fs.existsSync(path.join(DIST, rel));
+    return fs.existsSync(path.join(DIST, rel, "index.html")) ||
+      fs.existsSync(path.join(DIST, rel));
+  };
+  const deadLinks = new Map(); // href -> 参照元ページ数
+  for (const f of htmlFiles) {
+    const html = fs.readFileSync(f, "utf8");
+    for (const m of html.matchAll(/href="(\/[^"]*)"/g)) {
+      const href = m[1];
+      if (href.startsWith("//")) continue;
+      if (!resolveInternal(href)) {
+        deadLinks.set(href, (deadLinks.get(href) || 0) + 1);
+      }
+    }
+  }
+  console.log(`[リンクガード] 内部リンク総点検: 対象 ${htmlFiles.length} ページ / リンク切れ ${deadLinks.size} 件`);
+  if (deadLinks.size) {
+    const list = [...deadLinks.entries()]
+      .map(([h, n]) => `${h}（${n}ページから参照）`).join(", ");
+    const l = `内部リンク切れ ${deadLinks.size} 件: ${list}`;
+    console.log(`::warning::[リンクガード] ${l}`);
+    console.warn(`⚠⚠⚠ [リンクガード] ${l}`);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      try {
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+          `\n### ⚠ リンクガード警告\n- ${l}\n`);
+      } catch { /* サマリー書き込み失敗はビルドを止めない */ }
+    }
+  }
+}
