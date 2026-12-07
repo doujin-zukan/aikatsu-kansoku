@@ -744,6 +744,19 @@ const furimaCovered = pubs.filter((c) => c.furima).length;
 const indexChg = indexNow && indexPrev?.value
   ? (indexNow.value - indexPrev.value) / indexPrev.value * 100 : null;
 
+// ---------- 姉妹サイト相互リンク（2026-12-07 社長承認） ----------
+// 置くのはトップとハブページだけ（全カードページのフッターには置かない）。
+// アイプリ観測所（https://aipri.kurousagi-investor.com/）は未公開のため載せていない。公開後にこの一覧へ追加する。
+const SISTER_SITES = [
+  { key: "rabuka", name: "ラブカ買取＆販売価格観測所", url: "https://rabuka.kurousagi-investor.com/", desc: "ラブライブ！カードゲーム（ラブカ）の販売価格・買取目安を毎日記録" },
+  { key: "horoka", name: "ホロカ買取＆販売価格観測所", url: "https://horoka.kurousagi-investor.com/", desc: "ホロライブ オフィシャルカードゲーム（ホロカ）の販売価格・買取目安を毎日記録" },
+  { key: "aikatsu", name: "アイカツカード買取＆相場観測所", url: "https://aikatsu.kurousagi-investor.com/", desc: "アイカツカードのフリマ相場・買取価格を毎日記録" },
+];
+const sisterHtml = (selfKey) => `
+<h2>姉妹サイト</h2>
+<div class="cards">${SISTER_SITES.filter((s) => s.key !== selfKey).map((s) =>
+  `<div class="card"><div class="name"><a href="${s.url}">${s.name}</a></div><div class="muted">${s.desc}</div></div>`).join("")}</div>`;
+
 page("index.html", "/", "",
   `アイカツカードのフリマ相場・買取価格を毎日記録。収録${pubs.length}種、価格指数・高騰下落ランキング・買い時判定。`,
   `<div class="hero">
@@ -783,7 +796,7 @@ ${fallers.length
 <p>${rarityList.map(([r, ms]) =>
   `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>
 ${(RAKUTEN_GOODS.items || []).length ? `<h2>アイカツ関連商品</h2>
-<div class="hscroll hscroll-goods">${(RAKUTEN_GOODS.items || []).map((g) => goodsHtml(g)).join("")}</div>` : ""}`,
+<div class="hscroll hscroll-goods">${(RAKUTEN_GOODS.items || []).map((g) => goodsHtml(g)).join("")}</div>` : ""}${sisterHtml("aikatsu")}`,
   { active: "home", topPage: true });
 
 // ---------- カード一覧 ----------
@@ -1189,13 +1202,13 @@ page("series/index.html", "/series/", "シリーズ一覧",
 `<h1>シリーズ一覧</h1>
 <p class="muted">収録カードをシリーズごとに見る。</p>
 <div class="cards">${seriesList.map((p) =>
-  `<div class="card"><div class="name"><a href="/series/${p.key}/">${esc(p.name)}</a></div><div class="muted">${p.members.length}種収録</div></div>`).join("")}</div>`);
+  `<div class="card"><div class="name"><a href="/series/${p.key}/">${esc(p.name)}</a></div><div class="muted">${p.members.length}種収録</div></div>`).join("")}</div>${sisterHtml("aikatsu")}`);
 page("rarity/index.html", "/rarity/", "レアリティ一覧",
 `アイカツカードのレアリティ一覧。全${rarityList.length}種、各レアリティの収録カードのフリマ相場・買取価格を観測中。`,
 `<h1>レアリティ一覧</h1>
 <p class="muted">収録カードをレアリティごとに見る。</p>
 <p>${rarityList.map(([r, ms]) =>
-  `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>`);
+  `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>${sisterHtml("aikatsu")}`);
 
 // ---------- シリーズ別・レアリティ別 ----------
 for (const p of seriesList) {
