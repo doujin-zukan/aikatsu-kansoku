@@ -211,6 +211,24 @@ def pb_full_image_url(url):
     return re.sub(r"-\d+x\d+(?=\.[a-z]+$)", "", url)
 
 
+# プレースホルダ画像の判定（PDCA 2026-12-09）。
+# PRICE BASE は画像未掲載のカードに coming-soon.jpg（「Coming Soon」
+# の文字入り画像）を差し込む。このURLは HTTP 200 で返るため、
+# 「URL が空でない」「疎通する」だけの判定では画像ありと誤判定し、
+# プレースホルダのままランキングに載る事故になった（04-48
+# ドリーミーキャンディワンピ他8件）。プレースホルダは収集時点で
+# 「画像なし（NULL）」として扱い、selfhost で実画像を用意する。
+PLACEHOLDER_IMAGE_MARKERS = ("coming-soon", "coming_soon", "noimage",
+                             "no-image", "no_image", "placeholder")
+
+
+def is_placeholder_image(url):
+    if not url:
+        return False
+    u = url.lower()
+    return any(m in u for m in PLACEHOLDER_IMAGE_MARKERS)
+
+
 def parse_pricebase(page_html):
     """全セクションを処理順に走査し、行リストを返す。
 
@@ -298,6 +316,8 @@ def parse_pricebase(page_html):
             img_m = re.search(r'<img[^>]*src="([^"]+)"', li)
             img_url = pb_full_image_url(
                 html_mod.unescape(img_m.group(1))) if img_m else None
+            if is_placeholder_image(img_url):
+                img_url = None
             rows.append({
                 "section": sec_name, "series_hint": series,
                 "card_code": code, "rarity": rarity, "year": year,
@@ -620,6 +640,15 @@ def record_run(conn, today, source, fetched, stored, note=""):
 
 
 def store_master(conn, cards, today):
+    # 過去に保存されたプレースホルダURLの掃除（PDCA 2026-12-09）。
+    # image_url は COALESCE で既存値が勝つため、parse 側で弾いても
+    # 既存行のプレースホルダは残り続ける。ここで NULL に戻し、
+    # selfhost が実画像を用意できる状態にする。
+    for m in PLACEHOLDER_IMAGE_MARKERS:
+        conn.execute(
+            "UPDATE cards SET image_url = NULL"
+            " WHERE LOWER(image_url) LIKE ?",
+            ("%" + m + "%",))
     for c in cards.values():
         conn.execute(
             """INSERT INTO cards (code, name, rarity, series, series_name,
@@ -887,6 +916,8 @@ def pb_image_index(pb_html):
     def add(row):
         if not row.get("image_url") or not row.get("card_code"):
             return
+        if is_placeholder_image(row["image_url"]):
+            return
         key = (row["card_code"], bool(row["parallel"]))
         index.setdefault(key, []).append((row["name"], row["image_url"]))
 
@@ -947,13 +978,31 @@ def _pb_image_candidates(card, index):
     return out
 
 
-def selfhost_images(conn, today, pb_html=None):
-    """画像が NULL のカードと、リモートURLが死んでいるカードを
-    PRICE BASE 画像の自前配信へ切り替える。
+def _official_image_candidates(card):
+    """公式カードリスト（card.aikatsu.net）の画像URL候補。
 
-    供給元は PRICE BASE のみ（フルコンプ買取表には画像が無い。
-    PB は金額なし行にも画像があり、マスタ収録カードは全て
-    PB ページに画像つきで載ることを 2026-12-07 に確認済み）。
+    旧シリーズ（型番 NN-NN 形式）は全種が
+    cardlist/images/cardlist/cardimg/<型番>.png で公開されている
+    （2026-12-09 実測）。PRICE BASE に画像が無いカードの第一の
+    供給元にする。フレンズ／オンパレード／プラネットはカテゴリ
+    番号が型番から一意に決まらないため対象外（必要時に手動で
+    用意する）。
+    """
+    cc = (card["card_code"] or "").strip()
+    if re.fullmatch(r"\d{2}-\d+", cc):
+        return ["https://card.aikatsu.net/cardlist/images/cardlist/"
+                "cardimg/%s.png" % cc]
+    return []
+
+
+def selfhost_images(conn, today, pb_html=None):
+    """画像が NULL のカードと、リモートURLが死んでいるカード、
+    プレースホルダURLのカードを実画像の自前配信へ切り替える。
+
+    供給元は公式カードリスト（旧シリーズの型番パターン）と
+    PRICE BASE（フルコンプ買取表には画像が無い。PB は金額なし行
+    にも画像があるが、画像未掲載カードにはプレースホルダしか
+    無いため、その場合は公式側が供給元になる）。
     どの候補からも取得できないカードはそのまま（NULL は
     プレースホルダ表示になる）にして、件数だけ報告する。
     """
@@ -980,14 +1029,15 @@ def selfhost_images(conn, today, pb_html=None):
             if os.path.exists(os.path.join(
                     CARD_IMG_DIR, image_slug(code) + ".jpg.b64")):
                 continue
-        elif url:
+        elif url and not is_placeholder_image(url):
             st = _url_status(url)
             if st is None or st == 200:
                 stats["alive"] += 1
                 continue
         card = {"card_code": card_code, "name": name,
                 "rarity": rarity, "parallel": parallel}
-        cands = _pb_image_candidates(card, index)
+        cands = _official_image_candidates(card)
+        cands += _pb_image_candidates(card, index)
         got_url, data, _saw = _fetch_working(cands)
         if got_url is None:
             stats["unresolved"] += 1

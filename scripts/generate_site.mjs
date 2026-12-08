@@ -198,12 +198,28 @@ const pubs = [...byCode.values()];
 // (1) 画像なし公開カードがトップのトレンド欄に「画像なし」で載った
 //     → ここで検出し、トップのランキング/トレンド/新着欄から除外する
 //        （カードページ自体はプレースホルダのまま残す）。
+//     ※ 2026-12-09 社長方針：主対応は除外ではなく「実画像を用意
+//        して自前配信する」こと。この除外は画像が本当に用意でき
+//        ない場合の最後の安全弁。あわせて、PRICE BASE の
+//        プレースホルダ画像（coming-soon.jpg）を「画像あり」と
+//        誤判定しないよう正規化する（下記 PLACEHOLDER_IMG_RE）。
 // (2) 売り切れダミー価格（¥99,999 等のセンチネル価格）が販売価格に
 //     混入し、買取価格より安い「販売価格」がランキングに載った
 //     → センチネル価格と「販売 < 買取」の異常を検出して警告する。
 // 警告はビルドログと GitHub Actions の実行サマリーに残し、再発を
 // 社長の目視でなく当日中に気づけるようにする。
+// プレースホルダ画像（PRICE BASE の coming-soon.jpg 等）は「画像
+// あり」と扱わない（PDCA 2026-12-09）。プレースホルダURLは
+// HTTP 200 で返るため、URL の有無だけでは誤判定する。収集側でも
+// 弾くが、生成側でも正規化して二重に防ぐ。なお社長方針として、
+// 画像なしカードへの主対応は「ランキングから隠す」ことではなく
+// 「実画像を用意して自前配信する」こと。ここの除外は、画像が
+// 本当に用意できない場合の最後の安全弁としてのみ働く。
+const PLACEHOLDER_IMG_RE = /coming[-_]?soon|no[-_]?image|placeholder/i;
 for (const c of pubs) {
+  if (c.image_url && PLACEHOLDER_IMG_RE.test(c.image_url)) {
+    c.image_url = null;
+  }
   c.hasImage = !!(c.image_url && String(c.image_url).trim());
 }
 const imagelessPubs = pubs.filter((c) => !c.hasImage);
