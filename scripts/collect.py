@@ -223,6 +223,46 @@ def parse_pricebase(page_html):
         page_html)
     for i in range(1, len(sections) - 1, 2):
         raw_sections[html_mod.unescape(sections[i]).strip()] = sections[i + 1]
+    # 第1パス: セット商品の同梱品ブロックを特定する。
+    # PRICE BASE はセット商品の行の直後に同梱カードを並べ、各カードの
+    # 価格欄にもセット価格を繰り返し表示する（2026-12-08
+    # チアフルパステル12枚にセット価格¥52,500が付いた混入の対策）。
+    # 同梱カードとセット価格の対応を集め、第2パスで「そのカードに付いた
+    # セット価格と同額の価格」だけを単品価格から除外する。別セクションに
+    # ある同カードの正規の単品価格（異なる金額）は残す。
+    inclusions = {}
+    for body in raw_sections.values():
+        cur_set_price = None
+        for li in re.findall(r"<li>(.*?)</li>", body, re.S):
+            title_m = re.search(
+                r'class="price-list-title"[^>]*>(.*?)</p>', li, re.S)
+            meta_m = re.search(
+                r'class="price-list-meta"[^>]*>(.*?)</p>', li, re.S)
+            price_m = re.search(
+                r'class="price-list-price"[^>]*>(.*?)</p>', li, re.S)
+            if not (title_m and meta_m):
+                continue
+            title = html_mod.unescape(
+                re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+            meta = html_mod.unescape(
+                re.sub(r"<[^>]+>", "", meta_m.group(1))).strip()
+            li_price = None
+            if price_m:
+                pm = re.search(r"[\d,]+", re.sub(
+                    r"<[^>]+>", "", price_m.group(1)))
+                if pm:
+                    li_price = int(pm.group(0).replace(",", ""))
+            li_code, _r, _y = parse_pricebase_meta(meta)
+            if li_code is None:
+                if li_price is not None and (
+                        "同梱品" in title or "セット" in title):
+                    cur_set_price = li_price
+                continue
+            if cur_set_price is not None and li_price is not None:
+                if li_price == cur_set_price:
+                    inclusions[li_code] = cur_set_price
+                else:
+                    cur_set_price = None
     rows = []
     for sec_name in SECTION_ORDER:
         body = raw_sections.get(sec_name)
@@ -242,16 +282,19 @@ def parse_pricebase(page_html):
                 re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
             meta = html_mod.unescape(
                 re.sub(r"<[^>]+>", "", meta_m.group(1))).strip()
-            code, rarity, year = parse_pricebase_meta(meta)
-            if code is None:
-                continue  # 型番が取れない行（セット・付属品等）は対象外
-            name, parallel, variant = clean_pb_name(title, rarity)
             price = None
             if price_m:
                 ptxt = re.sub(r"<[^>]+>", "", price_m.group(1))
                 pm = re.search(r"[\d,]+", ptxt)
                 if pm:
                     price = int(pm.group(0).replace(",", ""))
+            code, rarity, year = parse_pricebase_meta(meta)
+            if code is None:
+                continue  # 型番が取れない行（セット・付属品等）は対象外
+            if price is not None and inclusions.get(code) == price:
+                # セット同梱品に付いたセット価格は単品価格ではない。
+                price = None
+            name, parallel, variant = clean_pb_name(title, rarity)
             img_m = re.search(r'<img[^>]*src="([^"]+)"', li)
             img_url = pb_full_image_url(
                 html_mod.unescape(img_m.group(1))) if img_m else None
