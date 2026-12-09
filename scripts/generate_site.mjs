@@ -1,4 +1,4 @@
-// アイカツカード買取＆相場観測所 静的生成器
+// アイカツ買取＆販売価格観測所 静的生成器
 // 構成はラブカ観測所（ホーム/カード一覧/指数/ポートフォリオ）と
 // 同型の自前実装。文言・デザインは自作。
 // 入力: data/kansoku.db / 出力: site-build/dist/
@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 
 const BASE = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DIST = path.join(BASE, "site-build", "dist");
-const SITE = "アイカツカード買取＆相場観測所";
+const SITE = "アイカツ買取＆販売価格観測所";
 const ORIGIN = "https://aikatsu.kurousagi-investor.com";
 
 // AdSense差し込み口: 既定値は無効（ユニット未作成）。
@@ -885,7 +885,7 @@ const indexChg = indexNow && indexPrev?.value
 const SISTER_SITES = [
   { key: "rabuka", name: "ラブカ買取＆販売価格観測所", url: "https://rabuka.kurousagi-investor.com/", desc: "ラブライブ！カードゲーム（ラブカ）の販売価格・買取目安を毎日記録" },
   { key: "horoka", name: "ホロカ買取＆販売価格観測所", url: "https://horoka.kurousagi-investor.com/", desc: "ホロライブ オフィシャルカードゲーム（ホロカ）の販売価格・買取目安を毎日記録" },
-  { key: "aikatsu", name: "アイカツカード買取＆相場観測所", url: "https://aikatsu.kurousagi-investor.com/", desc: "アイカツカードのフリマ相場・買取価格を毎日記録" },
+  { key: "aikatsu", name: "アイカツ買取＆販売価格観測所", url: "https://aikatsu.kurousagi-investor.com/", desc: "アイカツカードのフリマ相場・買取価格を毎日記録" },
   { key: "aipri", name: "アイプリカード買取＆相場観測所", url: "https://aipri.kurousagi-investor.com/", desc: "アイプリカードの買取価格・フリマ相場を毎日記録" },
   { key: "shadoba", name: "シャドバ買取＆相場観測所", url: "https://shadoba.kurousagi-investor.com/", desc: "シャドウバースエボルヴ（シャドバ）の販売価格・買取目安を毎日記録" },
   { key: "mtg", name: "MTG買取＆相場観測所", url: "https://mtg.kurousagi-investor.com/", desc: "マジック：ザ・ギャザリング（MTG）の買取価格・販売価格を毎日記録" },
