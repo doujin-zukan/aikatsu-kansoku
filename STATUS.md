@@ -366,3 +366,21 @@
 - 修正：生成器（scripts/generate_site.mjs）の画像コピー処理で、dist の `assets/card-img/.htaccess` を毎回書き出すようにした。中身は `Header set Cache-Control "no-cache"` ＋ mod_expires で有効期限0秒。対象はカード/BOX画像ディレクトリのみ（CSS/JS・アイコン等は現状維持）。未変更時は Last-Modified の再検証で 304 応答になり、差し替え時は次のアクセスで新画像が届く。
 - 検証：ローカル生成で全サイト生成成功・内部リンク切れ 0 件・.htaccess の出力内容を確認。deploy_ftp.py の --dry-run で `assets/card-img/.htaccess` がアップロード対象に入ることを確認。生成 HTML の画像URLに変更がないことも確認。
 - 反映方法：push 済み。次回の daily-update ワークフロー実行（定期実行）で生成・FTPデプロイされ本番反映される。本番の応答ヘッダー確認（card-img が no-cache になること）は反映後に行う。
+
+## クロール効率（内部リンク構造）監査（2026-12-10）
+
+生成結果（dist）を全ページ走査し、内部リンクの到達深度・孤立ページ・サイトマップ一致を測定した。
+
+- 対象 488 ページ／サイトマップ 486 URL：生成ページとサイトマップは完全一致（欠け・余分とも 0）。
+- カード詳細ページ 455 件：トップからの最大深度 2（1クリック 34 件／2クリック 421 件）、孤立 0 件、3クリック超 0 件。
+- 共通ナビ（全ページ）: ホーム／カード一覧／指数／ポートフォリオ＋案内系（このサイトについて・指数の説明・PR表記・プライバシーポリシー・お問い合わせ）＋姉妹サイト。/ranking/ はナビ外だがトップ本文から深度1で到達可能。
+- ページネーション: サーバー側の分割ページは無し（カード一覧は全件データ読込式）。シリーズ／レアリティ別ページ経由で全カードへ静的リンクが張られていることを到達性で確認済み。生成器内蔵リンクガードもリンク切れ 0 件。
+- 検出した問題: 索引ページ /series/ と /rarity/ がどこからもリンクされていない孤立ページだった（個別ページへのリンクはトップにあったが索引へのリンクが無かった）。
+- 修正（生成器 scripts/generate_site.mjs）: トップの「シリーズから探す」と「レアリティから探す」の見出しに、既存の more-link 書式で索引ページへのリンクを追加（/series/／/rarity/）。再生成で孤立は /series/ と /rarity/ が解消し、残る孤立は /search/（カード一覧へのリダイレクト専用ページで意図的・サイトマップ対象外）のみ。
+
+## IndexNow導入（2026-12-10）
+
+- 目的：Bing系検索エンジンへ更新URLを即時通知する（Googleには効かないが無料で害がないため導入）。
+- キー：`a4a4145c13c8d650672b6d3cfd12e74c`（サイト固有。公開ファイルとして配信する前提の値で秘密情報ではない）
+- 生成器（scripts/generate_site.mjs）：定数 `INDEXNOW_KEY` を追加し、`writePage` で dist ルートへ `a4a4145c13c8d650672b6d3cfd12e74c.txt`（中身はキーのみ）を出力するようにした。push済み（doujin-zukan/aikatsu-kansoku main, commit `a5c2516b`）。push前にリモート現行ファイルとローカル変更前ファイルの完全一致を確認済み。
+- ワークフロー（.github/workflows/daily.yml）：FTPデプロイ直後に sitemap.xml のURL（最大10,000件）を https://api.indexnow.org/indexnow へPOSTするステップ（Notify IndexNow、continue-on-error）を追加する差分を作成済み。コネクタではワークフローをpushできないため未反映。差分は ~/workspace/indexnow-workflow-diffs/aikatsu-kansoku.patch（親がWeb UI経由で反映予定）。反映されるまではキーファイルの配信のみで、通知は始まらない。
