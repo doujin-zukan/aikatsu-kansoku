@@ -221,6 +221,113 @@ function judge(card) {
     reason: `史上最安${yen(min)}との距離は+${dist.toFixed(1)}%です。` };
 }
 
+// 市況解説文（2026-12-11 社長承認）: 価格データからテンプレートで
+// 自動生成する。文章量を増やして自動広告のページ内ディスプレイを
+// 差し込まれやすくし、検索インデックスの材料も増やすのが目的。
+// ホロカ実装（commit be51ddc）のアイカツ適応版。アイカツには店舗の
+// 販売価格が無く、販売相当はフリマ相場（Yahoo!フリマ中央値、
+// c.furima）、買取はフルコンプ（c.buyFc）優先・無ければ PRICE BASE
+// 買取目安（c.buyPb）で、どちらもカード詳細ページの表示値そのものを
+// 使う。実データがある項目だけで文を組み立て、無い項目の文は出さ
+// ない。派生数値（増減率・差額・比率）はここで機械的に計算する。
+function marketCommentary(c) {
+  const sents = [];
+  if (c.series_name) {
+    sents.push(`${esc(c.name)}（${esc(c.card_code)}）は${esc(c.series_name)}収録` +
+      (c.rarity ? `、レアリティ${esc(c.rarity)}` : "") +
+      (c.variant ? `（${esc(c.variant)}）` : "") +
+      `の${c.parallel ? "パラレル" : ""}カードです。`);
+  }
+  // フリマ相場（販売相当）。最新確認で出品0件なら、過去の中央値を
+  // 現在の相場として述べず、出品があった時点の価格として述べる。
+  const furimaPrice = c.furima?.price ?? null;
+  const noListing = c.fstat && c.fstat.count === 0 &&
+    (!c.furima || c.fstat.date >= c.furima.date);
+  const furimaCurrent = furimaPrice != null && !noListing;
+  if (furimaCurrent) {
+    sents.push(`Yahoo!フリマの出品価格の中央値（フリマ相場）は${c.furima.date}記録で${yen(furimaPrice)}です。`);
+  } else if (furimaPrice != null && noListing) {
+    sents.push(`出品があった${c.furima.date}時点のフリマ相場（中央値）は${yen(furimaPrice)}で、${c.fstat.date}時点ではYahoo!フリマに出品がありません。`);
+  } else if (noListing) {
+    sents.push(`Yahoo!フリマでは${c.fstat.date}時点で出品がありません。`);
+  }
+  // 価格推移（価格記録が2時点以上ある出典をフリマ→フルコンプ→
+  // PRICE BASE の順で使い、出典名を明記する。1時点しか無ければ出さない）
+  const SRC_NAME = {
+    furima: "フリマ相場（中央値）",
+    fullcomp: "買取価格（フルコンプ秋葉原店）",
+    pricebase: "買取目安（PRICE BASE）",
+  };
+  for (const src of ["furima", "fullcomp", "pricebase"]) {
+    const hist = c.hist[src];
+    const priced = hist.filter((h) => h.price != null);
+    if (priced.length < 2) continue;
+    const cur = priced[priced.length - 1];
+    if (!(cur.price > 0)) break;
+    let past = null, period = "";
+    for (const days of [30, 7]) {
+      const target = addDays(cur.date, -days);
+      if (hist[0].date <= target) {
+        const v = valueAt(hist, target);
+        if (v != null && v > 0) {
+          past = v;
+          period = `直近${days}日（${target}〜${cur.date}）では`;
+          break;
+        }
+      }
+    }
+    if (past == null && priced[0].date < cur.date && priced[0].price > 0) {
+      past = priced[0].price;
+      period = `観測開始（${priced[0].date}）から${cur.date}までに`;
+    }
+    if (past != null) {
+      const pct = (cur.price - past) / past * 100;
+      const pctAbs = Math.abs(pct).toFixed(1);
+      const subj = `${SRC_NAME[src]}は${period}`;
+      if (pct >= 5) {
+        sents.push(`${subj}${yen(past)}から${yen(cur.price)}へ約${pctAbs}%上昇しており、相場は強含みです。`);
+      } else if (pct > 0.5) {
+        sents.push(`${subj}${yen(past)}から${yen(cur.price)}へ約${pctAbs}%の小幅な上昇となっています。`);
+      } else if (pct <= -5) {
+        sents.push(`${subj}${yen(past)}から${yen(cur.price)}へ約${pctAbs}%下落しており、相場は弱含みです。`);
+      } else if (pct < -0.5) {
+        sents.push(`${subj}${yen(past)}から${yen(cur.price)}へ約${pctAbs}%の小幅な下落となっています。`);
+      } else {
+        sents.push(`${SRC_NAME[src]}は${period.replace(/(では|に)$/, "")}の価格が${yen(past)}から${yen(cur.price)}で、大きな変動はなく横ばいです。`);
+      }
+    }
+    break;
+  }
+  // 買取との比較（表示優先順位はカード表示と同じフルコンプ→
+  // PRICE BASE。現在の相場が無いカードは買取価格だけを述べる）
+  const buyDisp = c.buyFc?.price != null
+    ? { label: SRC_NAME.fullcomp, row: c.buyFc }
+    : c.buyPb?.price != null
+      ? { label: SRC_NAME.pricebase, row: c.buyPb }
+      : null;
+  if (buyDisp && !furimaCurrent) {
+    sents.push(`${buyDisp.label}は${buyDisp.row.date}記録で${yen(buyDisp.row.price)}です。`);
+  } else if (buyDisp && furimaCurrent) {
+    const buy = buyDisp.row.price;
+    if (buy < furimaPrice) {
+      const ratio = Math.round(buy / furimaPrice * 100);
+      sents.push(`${buyDisp.label}は${yen(buy)}で、フリマ相場との差は${yen(furimaPrice - buy)}（買取はフリマ相場の約${ratio}%）です。`);
+    } else if (buy > furimaPrice) {
+      sents.push(`${buyDisp.label}は${yen(buy)}で、フリマ相場を上回っています。`);
+    } else {
+      sents.push(`${buyDisp.label}は${yen(buy)}で、フリマ相場と同額です。`);
+    }
+  }
+  // フリマ出品状況（枠が余る場合のみ）
+  if (sents.length < 4 && c.fstat && c.fstat.count > 0) {
+    sents.push(c.fstat.mean != null
+      ? `${c.fstat.date}時点でYahoo!フリマの出品は${c.fstat.count}件、出品価格の平均は${yen(c.fstat.mean)}です。`
+      : `${c.fstat.date}時点でYahoo!フリマの出品は${c.fstat.count}件です。`);
+  }
+  if (sents.length < 2) return "";
+  return `<h2>市況解説</h2>\n<p>${sents.slice(0, 4).join("")}</p>\n`;
+}
+
 for (const c of byCode.values()) {
   c.furima = latest(c.hist.furima);
   c.buyFc = latest(c.hist.fullcomp);
@@ -1284,7 +1391,7 @@ ${j.key === "none" ? "" : `<div style="margin:8px 0">${judgeBadge(j, ' style="fo
 </div>
 <p class="muted small" style="margin-top:10px">フリマ相場はYahoo!フリマに出品中の価格（検索1ページ目、最大100件）の統計です。通常版とパラレル版は分けて集計しています。買取価格は出典ごとに併記しており、性質が異なるため単純比較はできません。</p>
 <p style="margin-top:14px"><button class="btn ghost" type="button" data-mylist="${esc(c.code)}">☆ ポートフォリオに追加</button></p>
-<h2>価格推移</h2>
+${marketCommentary(c)}<h2>価格推移</h2>
 <div class="panel">${priceChart([
 { label: "フリマ相場（中央値）", color: "#db2777", hist: c.hist.furima },
 { label: "買取価格（フルコンプ）", color: "#059669", hist: c.hist.fullcomp },
