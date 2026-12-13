@@ -91,6 +91,34 @@ RARITY_JP = {
 }
 CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9★][A-Za-z0-9★-]*-\S+$")
 
+# 型番パースに失敗して捨てた行の記録（PDCA 2026-12-13、ラブカ
+# LL! 表記欠落の横展開）。捨てた行は main() で stderr 警告＋
+# runs(source='unparsed') に残し、無言で落とさない。
+UNPARSED_CODES = []
+
+
+def _record_unparsed(item):
+    item = str(item).strip()
+    if item and item not in UNPARSED_CODES:
+        UNPARSED_CODES.append(item)
+
+
+def _flush_unparsed(conn, today):
+    if not UNPARSED_CODES:
+        return
+    note = "unparsed dropped: " + ",".join(UNPARSED_CODES[:50])
+    print("WARNING " + note, file=sys.stderr)
+    try:
+        conn.execute(
+            """INSERT OR REPLACE INTO runs
+               (date, source, fetched, stored, note)
+               VALUES (?, 'unparsed', ?, 0, ?)""",
+            (today, len(UNPARSED_CODES), note))
+        conn.commit()
+    except Exception:
+        pass
+
+
 
 def fetch(url, timeout=60):
     req = urllib.request.Request(url, headers={
@@ -133,15 +161,21 @@ def parse_pricebase_meta(meta):
     parts = norm(meta).split()
     if not parts:
         return None, None, None
+    # 型番トークンは末尾とは限らない（2026-12-13 実測:
+    # 'EP-019 N' の逆順表記4件が末尾前提で脱落していた）。
     code = None
-    if CODE_TOKEN_RE.match(parts[-1]) and any(
-            ch.isdigit() or ch == "★" for ch in parts[-1]):
-        code = parts[-1].upper()
+    code_i = None
+    for i, tok in enumerate(parts):
+        if CODE_TOKEN_RE.match(tok) and any(
+                ch.isdigit() or ch == "★" for ch in tok):
+            code = tok.upper()
+            code_i = i
+            break
     if code is None:
         return None, None, None
     rarity = None
     year = None
-    for tok in parts[:-1]:
+    for tok in parts[:code_i] + parts[code_i + 1:]:
         if tok in RARITY_JP:
             rarity = RARITY_JP[tok]
         elif re.fullmatch(r"[A-Za-z]+\+?", tok):
@@ -281,10 +315,15 @@ def parse_pricebase(page_html):
                     inclusions[li_code] = cur_set_price
                 else:
                     cur_set_price = None
+    for sec_name in raw_sections:
+        if sec_name not in SERIES_MAP:
+            # 未知セクションは丸ごと落ちるため必ず記録する
+            _record_unparsed("pricebase unknown-section: " + sec_name)
     rows = []
     for sec_name in SECTION_ORDER:
         body = raw_sections.get(sec_name)
         if body is None:
+            _record_unparsed("pricebase missing-section: " + sec_name)
             continue
         series, _disp = SERIES_MAP[sec_name]
         for li in re.findall(r"<li>(.*?)</li>", body, re.S):
@@ -295,6 +334,9 @@ def parse_pricebase(page_html):
             price_m = re.search(
                 r'class="price-list-price"[^>]*>(.*?)</p>', li, re.S)
             if not (title_m and meta_m):
+                _record_unparsed(
+                    "pricebase no-title/meta section=%s li=%s"
+                    % (sec_name, re.sub(r"<[^>]+>", " ", li)[:160]))
                 continue
             title = html_mod.unescape(
                 re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
@@ -308,7 +350,14 @@ def parse_pricebase(page_html):
                     price = int(pm.group(0).replace(",", ""))
             code, rarity, year = parse_pricebase_meta(meta)
             if code is None:
-                continue  # 型番が取れない行（セット・付属品等）は対象外
+                # 型番が取れない行（セット・付属品等）は対象外だが
+                # 無言で捨てない（2026-12-13 実測173件、大半は
+                # セット商品。単品カードの新表記が混ざればここに
+                # 出る）
+                _record_unparsed(
+                    "pricebase no-code section=%s title=%s meta=%s"
+                    % (sec_name, title, meta))
+                continue
             if price is not None and inclusions.get(code) == price:
                 # セット同梱品に付いたセット価格は単品価格ではない。
                 price = None
@@ -343,6 +392,7 @@ def parse_fullcomp(page_html):
         parallel = ("★" in name_field) or ("※パラレル" in name_field)
         code_m = re.search(r"\(([A-Za-z0-9★-]+)\)", name_field)
         if not code_m:
+            _record_unparsed("fullcomp no-code: " + name_field[:160])
             continue
         card_code = code_m.group(1).upper()
         # 型番末尾にレアリティ表記がくっつく表記がある
@@ -717,7 +767,9 @@ def collect_buy(today, conn):
     conn.commit()
     record_run(conn, today, "pricebase", fetched["pricebase"],
                stored["pricebase"],
-               "priced_rows=%d" % len(pb_priced))
+               "rows=%d priced_rows=%d unpriced_not_in_master=%d"
+               % (len(pb_rows), len(pb_priced),
+                  len(pb_rows) - len(pb_priced)))
     record_run(conn, today, "fullcomp", fetched["fullcomp"],
                stored["fullcomp"], "rows=%d" % len(fc_rows))
     print("master: %d cards" % len(cards), flush=True)
@@ -1402,6 +1454,7 @@ def main():
         except Exception as e:
             # 画像の自前配信は失敗しても収集全体は止めない
             print("selfhost: FAILED %s" % e, file=sys.stderr)
+    _flush_unparsed(conn, today)
     conn.close()
     return 1 if failed else 0
 
