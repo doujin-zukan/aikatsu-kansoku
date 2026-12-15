@@ -1349,7 +1349,7 @@ ${(RAKUTEN_GOODS.items || []).length ? `<h2>アイカツ関連商品</h2>
   { active: "home", topPage: true });
 
 // ---------- カード一覧 ----------
-page("all-card/index.html", "/all-card/", "カード一覧",
+page("all-card/index.html", "/all-card/", "アイカツカード一覧｜カードの値段・買取価格・相場",
   `アイカツカード収録${pubs.length}種のフリマ相場・買取価格一覧。検索・シリーズ/レアリティ絞り込み・価格/変動率ソート。`,
   `<h1>カード一覧</h1>
 <p class="muted">買取表に載る${pubs.length}種を収録。価格は${today}時点の記録です。</p>
@@ -1461,7 +1461,7 @@ function indexStats(series) {
 </div>`;
 }
 
-page("chart-index/index.html", "/chart-index/", "アイカツ指数",
+page("chart-index/index.html", "/chart-index/", "アイカツカード指数｜カード価格指数・相場の動き",
   `アイカツカードのフリマ相場上位${INDEX_SIZE}種の価格指数。基準日${firstDate}=100。`,
   `<h1>アイカツ指数</h1>
 <p class="muted">基準日（${firstDate}）のフリマ相場（中央値）上位${indexMembers.length}種を固定バスケットとし、各カードの価格比の平均を指数化したものです。基準日＝100。<a href="/chart-index/about/">指数の定義・計算方法 →</a></p>
@@ -1667,9 +1667,16 @@ for (const c of pubs) {
 const j = c.judge;
 const bh = baseHist(c);
 const prices = bh.map((h) => h.price).filter((p) => p != null && p > 0); // ¥0/価格なし記録を統計に入れない
+const metaParts = [];
+if (c.furima?.price > 0 && c.fstat?.count > 0) metaParts.push(`フリマ相場は${yen(c.furima.price)}（${c.furima.date}記録）`);
+const metaBuy = c.buyFc?.price > 0 ? ["買取価格", c.buyFc] : c.buyPb?.price > 0 ? ["買取目安", c.buyPb] : null;
+if (metaBuy) metaParts.push(`${metaBuy[0]}は${yen(metaBuy[1].price)}（${metaBuy[1].date}記録）`);
+const metaDesc = metaParts.length
+  ? `${c.name}（${c.card_code}）の値段・相場。${metaParts.join("、")}。価格推移と買い時判定、関連カードも掲載。`
+  : `${c.name}（${c.card_code}）のフリマ相場・買取価格と価格推移、買い時判定。`;
 page(`card/${slug(c.code)}/index.html`, `/card/${slug(c.code)}/`,
 `${c.name}（${c.card_code}）の買取価格・フリマ相場`,
-`${c.name}（${c.card_code}）のフリマ相場・買取価格と価格推移、買い時判定。`,
+metaDesc,
 `<h1>${esc(c.name)}</h1>
 <p>${chipsHtml(c)}
 <span class="chip">${esc(c.card_code)}</span>${c.part ? `<span class="chip">${esc(c.part)}</span>` : ""}</p>
@@ -1721,8 +1728,8 @@ ${[...c.hist.pricebase].reverse().map((h) =>
 }
 
 // ---------- ランキング ----------
-page("ranking/index.html", "/ranking/", "高額ランキング",
-"アイカツカードのフリマ相場・買取価格の高額ランキング。",
+page("ranking/index.html", "/ranking/", "アイカツカードで一番高いカード｜高額ランキング・買取価格・相場",
+"アイカツカードで一番高いカードは？フリマ相場・買取価格の高額ランキング。値段の高い順に毎日記録。",
 `<h1>高額ランキング</h1>
 <h2>フリマ相場（中央値）</h2>
 <table><tr><th>順位</th><th>カード</th><th>レアリティ</th><th>フリマ相場</th><th>出品数</th><th>前日比</th><th>判定</th></tr>
@@ -1742,13 +1749,13 @@ ${byBuyPbDesc.filter((c) => c.buyPb).slice(0, 100).map((c, i) =>
 
 // ---------- シリーズ・レアリティの一覧ハブ ----------
 // /series/ と /rarity/ に index が無いとサーバが403を返し、ハブURLが死ぬため一覧ページを置く（2026-12-07 SEO診断）。
-page("series/index.html", "/series/", "シリーズ一覧",
+page("series/index.html", "/series/", "アイカツカード 弾・シリーズ別一覧｜買取価格・相場",
 `アイカツカードのシリーズ一覧。全${seriesList.length}シリーズ、各シリーズの収録カードのフリマ相場・買取価格を観測中。`,
 `<h1>シリーズ一覧</h1>
 <p class="muted">収録カードをシリーズごとに見る。</p>
 <div class="cards">${seriesList.map((p) =>
   `<div class="card"><div class="name"><a href="/series/${p.key}/">${esc(p.name)}</a></div><div class="muted">${p.members.length}種収録</div></div>`).join("")}</div>`);
-page("rarity/index.html", "/rarity/", "レアリティ一覧",
+page("rarity/index.html", "/rarity/", "アイカツカード レアリティ別一覧｜買取価格・相場",
 `アイカツカードのレアリティ一覧。全${rarityList.length}種、各レアリティの収録カードのフリマ相場・買取価格を観測中。`,
 `<h1>レアリティ一覧</h1>
 <p class="muted">収録カードをレアリティごとに見る。</p>
