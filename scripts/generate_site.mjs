@@ -1719,6 +1719,44 @@ ${[...c.hist.pricebase].reverse().map((h) =>
 }
 
 // ---------- ランキング ----------
+// 検索意図FAQ（2026-12-16）: 「一番高いカード」「買取価格」等の検索に、
+// 実データで答える。最高額カードはランキング表の1位と同一カード・同一
+// 出典系列の価格・記録日から取り、表示ラベルと出典を一致させる。
+// 同名・同型番の別仕様と混線しないよう、型番＋パラレル／仕様まで明記する。
+const faqCardLabel = (c) =>
+  `${c.name}（${c.card_code}${c.parallel ? " パラレル" : ""}${c.variant ? "（" + c.variant + "）" : ""}）`;
+const topFurimaCard = byFurimaDesc.find((c) => c.furima?.price > 0);
+const topFurimaCount = topFurimaCard?.fstat &&
+  topFurimaCard.fstat.date === topFurimaCard.furima.date &&
+  topFurimaCard.fstat.count > 0
+  ? `、出品${topFurimaCard.fstat.count}件` : "";
+const topBuyFcCard = byBuyFcDesc.find((c) => c.buyFc?.price > 0);
+const rankingFaqs = [];
+if (topFurimaCard) rankingFaqs.push({
+  q: "アイカツカードで一番高いカードは？",
+  a: `当サイトの記録では、フリマ相場（Yahoo!フリマ出品価格の中央値）が最も高いのは「${faqCardLabel(topFurimaCard)}」で、${yen(topFurimaCard.furima.price)}（${topFurimaCard.furima.date}記録${topFurimaCount}）です。最新の順位はこのページのフリマ相場ランキングで確認できます。`,
+  aHtml: `当サイトの記録では、フリマ相場（Yahoo!フリマ出品価格の中央値）が最も高いのは「<a href="/card/${slug(topFurimaCard.code)}/">${esc(faqCardLabel(topFurimaCard))}</a>」で、<b>${yen(topFurimaCard.furima.price)}</b>（${topFurimaCard.furima.date}記録${topFurimaCount}）です。最新の順位はこのページのフリマ相場ランキングで確認できます。`,
+});
+if (topBuyFcCard) rankingFaqs.push({
+  q: "アイカツカードの買取価格はどこで確認できますか？",
+  a: `このページの「買取価格（フルコンプ秋葉原店）」ランキングと、各カードページで確認できます。買取価格が最も高いのは「${faqCardLabel(topBuyFcCard)}」の${yen(topBuyFcCard.buyFc.price)}（${topBuyFcCard.buyFc.date}記録）です。PRICE BASEの「買取目安」も併記していますが、出典が異なるため金額は一致しません。`,
+  aHtml: `このページの「買取価格（フルコンプ秋葉原店）」ランキングと、各カードページで確認できます。買取価格が最も高いのは「<a href="/card/${slug(topBuyFcCard.code)}/">${esc(faqCardLabel(topBuyFcCard))}</a>」の<b>${yen(topBuyFcCard.buyFc.price)}</b>（${topBuyFcCard.buyFc.date}記録）です。PRICE BASEの「買取目安」も併記していますが、出典が異なるため金額は一致しません。`,
+});
+rankingFaqs.push({
+  q: "ランキングの価格はいつ更新されますか？",
+  a: `価格は1日1回記録し、変化した日だけを履歴に残しています。表示価格は各記録日時点のもので、現在の価格・出品状況を保証するものではありません。購入・売却の際は各サービスの最新価格をご確認ください。収録は${pubs.length}種です。`,
+});
+
+const rankingFaqHtml = rankingFaqs.length ? `<h2>よくある質問</h2>
+<div class="panel">${rankingFaqs.map((f) =>
+`<h3 style="font-size:15px;margin:14px 0 6px">${esc(f.q)}</h3>
+<p style="margin:0">${f.aHtml ?? esc(f.a)}</p>`).join("\n")}</div>` : "";
+const rankingFaqLd = rankingFaqs.length ? `<script type="application/ld+json">${JSON.stringify({
+  "@context": "https://schema.org", "@type": "FAQPage",
+  mainEntity: rankingFaqs.map((f) => ({ "@type": "Question", name: f.q,
+    acceptedAnswer: { "@type": "Answer", text: f.a } })),
+}).replace(/</g, "\\u003c")}</script>
+` : "";
 page("ranking/index.html", "/ranking/", "アイカツカードで一番高いカード｜高額ランキング・買取価格・相場",
 "アイカツカードで一番高いカードは？フリマ相場・買取価格の高額ランキング。値段の高い順に毎日記録。",
 `<h1>高額ランキング</h1>
@@ -1736,7 +1774,8 @@ ${byBuyFcDesc.filter((c) => c.buyFc).slice(0, 100).map((c, i) =>
 <table><tr><th>順位</th><th>カード</th><th>レアリティ</th><th>買取目安</th><th>判定</th></tr>
 ${byBuyPbDesc.filter((c) => c.buyPb).slice(0, 100).map((c, i) =>
 `<tr><td><span class="rank-badge${i < 3 ? " r" + (i + 1) : ""}">${i + 1}</span></td><td>${thumbHtml(c, "thumb-s")}<a href="/card/${slug(c.code)}/">${esc(c.name)}</a>${c.parallel ? ' <span class="chip">パラレル</span>' : ""}<div class="code small muted">${esc(c.card_code)}${c.variant ? "（" + esc(c.variant) + "）" : ""}</div></td><td>${esc(c.rarity || "—")}</td><td><b>${yen(c.buyPb.price)}</b></td><td>${judgeBadge(c.judge)}</td></tr>`).join("")}
-</table>`);
+</table>
+${rankingFaqHtml}`, { extraHead: rankingFaqLd });
 
 // ---------- シリーズ・レアリティの一覧ハブ ----------
 // /series/ と /rarity/ に index が無いとサーバが403を返し、ハブURLが死ぬため一覧ページを置く（2026-12-07 SEO診断）。
