@@ -23,6 +23,12 @@
 バリエーション」の複合キー。型番だけでは一意にならない
 （年次違いの同型番、(第1弾)/(特典) 等の同型番バリエーション、
 再録）ための設計（フェーズ1 STATUS.md 参照）。
+ただしキーにカード名は含まれないため、寄せ（セクション由来の
+シリーズ推定・レアリティ空違い等）は必ず名前一致を条件にする。
+同一キーで名前が違う行は別バリアントとして variant に名前を
+入れて分離し、衝突として集計・警告・runs 記録する
+（PDCA 2026-12-17、ホロカ博衣こより SR 欠落の横展開。アイカツ
+ではプロモ PA-005 等9件が年次シリーズ側へ吸収され欠落していた）。
 
 価格記録は「変化した日だけ記録」方式。同一 (code, source) で
 (price, stock) が前回記録と同一なら新規行を作らない。
@@ -114,6 +120,35 @@ def _flush_unparsed(conn, today):
                (date, source, fetched, stored, note)
                VALUES (?, 'unparsed', ?, 0, ?)""",
             (today, len(UNPARSED_CODES), note))
+        conn.commit()
+    except Exception:
+        pass
+
+
+# 同一型番・同一レアリティで名前が違うバリアントの衝突記録
+# （PDCA 2026-12-17、ホロカ博衣こより hBP04-012-SR 欠落の
+# 横展開）。衝突は無言で上書き・吸収せず、分離した上で
+# main() で stderr 警告＋runs(source='collision') に残す。
+COLLISIONS = []
+
+
+def _record_collision(item):
+    item = str(item).strip()
+    if item and item not in COLLISIONS:
+        COLLISIONS.append(item)
+
+
+def _flush_collisions(conn, today):
+    if not COLLISIONS:
+        return
+    note = "name collisions separated: " + " / ".join(COLLISIONS[:50])
+    print("WARNING " + note, file=sys.stderr)
+    try:
+        conn.execute(
+            """INSERT OR REPLACE INTO runs
+               (date, source, fetched, stored, note)
+               VALUES (?, 'collision', ?, 0, ?)""",
+            (today, len(COLLISIONS), note))
         conn.commit()
     except Exception:
         pass
@@ -433,7 +468,11 @@ def resolve_master(pb_rows, fc_rows):
             # あるため、既存カードがあればそちらへ寄せる
             cand = set()
             for k, c in cards.items():
+                # 名前一致を必須にする（PDCA 2026-12-17）: 同型番・
+                # 同レアリティでも名前が違えば別バリアントであり、
+                # 名前を見ずに寄せると片方が欠落する。
                 if (c["card_code"] == row["card_code"]
+                        and c["name"] == row["name"]
                         and c["parallel"] == (1 if row["parallel"] else 0)
                         and c["variant"] == row.get("variant", "")
                         and (not c["rarity"] or not row.get("rarity")
@@ -452,6 +491,7 @@ def resolve_master(pb_rows, fc_rows):
                 cand = set()
                 for k, c in cards.items():
                     if (c["card_code"] == row["card_code"]
+                            and c["name"] == row["name"]
                             and c["parallel"] == (1 if row["parallel"]
                                                   else 0)
                             and c["variant"] == row.get("variant", "")
@@ -485,9 +525,10 @@ def resolve_master(pb_rows, fc_rows):
         if key not in cards:
             # レアリティ空違いの既存キーがあればそちらへ寄せる
             alt = None
-            for k in cards:
+            for k, c in cards.items():
                 p = k.split("|")
                 if (p[0] == series and p[1] == row["card_code"]
+                        and c["name"] == row["name"]
                         and p[3] == ("P" if row["parallel"] else "")
                         and p[4] == row.get("variant", "")
                         and (p[2] == "" or not row.get("rarity"))):
@@ -495,6 +536,19 @@ def resolve_master(pb_rows, fc_rows):
                     break
             if alt:
                 key = alt
+        if key in cards and cards[key]["name"] != row["name"]:
+            # 同一キー（シリーズ|型番|レアリティ|パラレル|variant）
+            # で名前が違う＝別バリアント。無言で吸収せず、variant に
+            # 名前を入れた別キーへ分離し衝突として記録する
+            # （PDCA 2026-12-17）。
+            _record_collision(
+                "%s existing=%s incoming=%s"
+                % (key, cards[key]["name"], row["name"]))
+            sep_variant = ((row.get("variant", "") + "・")
+                           if row.get("variant") else "") + row["name"]
+            key = make_key(series, row["card_code"], row.get("rarity"),
+                           row["parallel"], sep_variant)
+            row = dict(row, variant=sep_variant)
         if key not in cards:
             cards[key] = {
                 "code": key, "name": row["name"],
@@ -689,6 +743,51 @@ def record_run(conn, today, source, fetched, stored, note=""):
     conn.commit()
 
 
+def reconcile_with_db(conn, cards, prices):
+    """当日の解決キーを DB 既存キーへ寄せる（レアリティ空違い）。
+
+    PB の meta 表記ゆれでレアリティが空になった日は、既存の
+    レアリティ付きキーと別キーが生まれ同一カードが2レコード化
+    する（実測 2026-12-17: y2016|PZ-006|R| 既存に対し当日解決は
+    レアリティ空。従来は同型番プロモ行の吸収で偶然埋まっていた）。
+    DB に無いキーで、シリーズ・型番・名前・パラレル・variant が
+    一致しレアリティだけ違う（片方が空）既存カードが1件だけ
+    あれば、そのキーへリマップする。名前が違うものは寄せない。
+    """
+    existing = conn.execute(
+        "SELECT code, name, rarity, series, card_code, parallel,"
+        " variant FROM cards").fetchall()
+    by_identity = {}
+    for code, name, rarity, series, card_code, parallel, variant in existing:
+        by_identity.setdefault(
+            (series, card_code, name, parallel, variant or ""),
+            []).append((code, rarity))
+    for key in list(cards):
+        if any(code == key for code, _r in by_identity.get(
+                (cards[key]["series"], cards[key]["card_code"],
+                 cards[key]["name"], cards[key]["parallel"],
+                 cards[key].get("variant", "")), [])):
+            continue
+        cands = [(code, rarity) for code, rarity in by_identity.get(
+            (cards[key]["series"], cards[key]["card_code"],
+             cards[key]["name"], cards[key]["parallel"],
+             cards[key].get("variant", "")), [])
+            if not rarity or not cards[key].get("rarity")]
+        if len(cands) != 1:
+            continue
+        new_key, db_rarity = cands[0]
+        if new_key in cards:
+            continue
+        card = cards.pop(key)
+        card["code"] = new_key
+        if db_rarity:
+            card["rarity"] = db_rarity
+        cards[new_key] = card
+        if key in prices:
+            prices.setdefault(new_key, {}).update(prices.pop(key))
+    return cards, prices
+
+
 def store_master(conn, cards, today):
     # 過去に保存されたプレースホルダURLの掃除（PDCA 2026-12-09）。
     # image_url は COALESCE で既存値が勝つため、parse 側で弾いても
@@ -699,7 +798,18 @@ def store_master(conn, cards, today):
             "UPDATE cards SET image_url = NULL"
             " WHERE LOWER(image_url) LIKE ?",
             ("%" + m + "%",))
+    existing_names = dict(conn.execute(
+        "SELECT code, name FROM cards").fetchall())
     for c in cards.values():
+        if (c["code"] in existing_names
+                and existing_names[c["code"]] != c["name"]):
+            # DB既存行と名前が違う同一キーは別バリアントの衝突。
+            # ON CONFLICT の name 上書きで既存カードを潰さず、
+            # 記録してこの行の保存を止める（PDCA 2026-12-17）。
+            _record_collision(
+                "store %s existing=%s incoming=%s"
+                % (c["code"], existing_names[c["code"]], c["name"]))
+            continue
         conn.execute(
             """INSERT INTO cards (code, name, rarity, series, series_name,
                                   card_code, part, parallel, variant,
@@ -755,6 +865,7 @@ def collect_buy(today, conn):
     print("fullcomp: rows=%d" % len(fc_rows), flush=True)
 
     cards, prices = resolve_master(pb_rows, fc_rows)
+    cards, prices = reconcile_with_db(conn, cards, prices)
     store_master(conn, cards, today)
     stored = {"pricebase": 0, "fullcomp": 0}
     fetched = {"pricebase": 0, "fullcomp": 0}
@@ -1455,6 +1566,7 @@ def main():
             # 画像の自前配信は失敗しても収集全体は止めない
             print("selfhost: FAILED %s" % e, file=sys.stderr)
     _flush_unparsed(conn, today)
+    _flush_collisions(conn, today)
     conn.close()
     return 1 if failed else 0
 

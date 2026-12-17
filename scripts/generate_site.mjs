@@ -507,25 +507,57 @@ for (const c of pubs) {
 const severeHits = [...sentinelHits,
   ...inversionHits.filter((l) => l.includes("（大幅逆転）"))];
 // 同一カードの重複掲載の検出（PDCA 2026-12-07）: variant 違いで
-// 同一 (card_code, parallel) が2レコード化すると、ランキングで
-// 同じカードが2行出る。データ側の寄せ漏れをビルド時に可視化する。
+// 同一 (name, card_code, parallel) が2レコード化すると、
+// ランキングで同じカードが2行出る。データ側の寄せ漏れを
+// ビルド時に可視化する。
+// PDCA 2026-12-17（ホロカ博衣こより SR 欠落の横展開）: 同一
+// 型番・同一レアリティでも名前が違うものは別バリアントで、
+// 重複ではない（アイカツではプロモ PA-005 等9件が名前を見ない
+// 寄せで年次シリーズ側へ吸収され欠落していた）。名前違いは
+// 「分離済みバリアント」として件数と一覧を出し、分離が保たれて
+// いることを毎ビルド確認できるようにする。あわせて slug 衝突
+// （生成ページが上書きされ1件に潰れる）を検出する。
 const dupGroups = new Map();
 for (const c of pubs) {
-  const k = `${c.card_code}|${c.parallel ? "P" : ""}`;
+  const k = `${c.name}|${c.card_code}|${c.parallel ? "P" : ""}`;
   if (!dupGroups.has(k)) dupGroups.set(k, []);
   dupGroups.get(k).push(c.code);
 }
 const dupHits = [...dupGroups.entries()]
   .filter(([, v]) => v.length > 1)
   .map(([k, v]) => `${k}: ${v.join(", ")}`);
+const variantGroups = new Map();
+for (const c of pubs) {
+  const k = `${c.card_code}|${c.rarity || ""}|${c.parallel ? "P" : ""}`;
+  if (!variantGroups.has(k)) variantGroups.set(k, []);
+  variantGroups.get(k).push(c);
+}
+const variantHits = [...variantGroups.entries()]
+  .filter(([, v]) => new Set(v.map((c) => c.name)).size > 1)
+  .map(([k, v]) => `${k}: ` +
+    v.map((c) => `${c.code}=${c.name}`).join(", "));
+const slugGroups = new Map();
+for (const c of pubs) {
+  const k = slug(c.code);
+  if (!slugGroups.has(k)) slugGroups.set(k, []);
+  slugGroups.get(k).push(c.code);
+}
+const slugHits = [...slugGroups.entries()]
+  .filter(([, v]) => v.length > 1)
+  .map(([k, v]) => `${k}: ${v.join(", ")}`);
+console.log(`[品質ガード] 同型番・同レアリティの別名バリアント（分離済み）: ${variantHits.length} グループ / slug衝突: ${slugHits.length} 件`);
+for (const l of variantHits) {
+  console.log(`[品質ガード] 分離済みバリアント ${l}`);
+}
 console.log(`[品質ガード] 画像なし公開カード: ${imagelessPubs.length} 件 / センチネル価格: ${sentinelHits.length} 件 / 販売<買取: ${inversionHits.length} 件（うち大幅逆転 ${severeHits.length - sentinelHits.length} 件） / 重複カード: ${dupHits.length} 件`);
-if (imagelessPubs.length || severeHits.length || inversionHits.length || dupHits.length) {
+if (imagelessPubs.length || severeHits.length || inversionHits.length || dupHits.length || slugHits.length) {
   const guardLines = [];
   if (imagelessPubs.length) {
     guardLines.push(`画像なし公開カード ${imagelessPubs.length} 件（トップ欄から除外）: ` +
       imagelessPubs.map((c) => c.code).join(", "));
   }
   for (const l of dupHits) guardLines.push(`重複カード（要対応）: ${l}`);
+  for (const l of slugHits) guardLines.push(`slug衝突（要対応）: ${l}`);
   for (const l of severeHits) guardLines.push(`価格異常（要対応）: ${l}`);
   if (inversionHits.length) {
     guardLines.push(`販売<買取 ${inversionHits.length} 件: ` + inversionHits.join(" / "));
